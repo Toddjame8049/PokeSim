@@ -8,6 +8,7 @@ The encounter odds come from core's tables read from the adventure's own cartrid
 run's overrides applied, never from a committed table. Each host loads them once per adventure.
 """
 import logging
+from functools import cached_property
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -35,6 +36,8 @@ GEN2_TIMES = {'morn': 'morning', 'day': 'day', 'nite': 'night'}
 # unverified dump, meets its target in this percent of encounters, with this many steps between them.
 UNPRICED_CHANCE = 10
 UNPRICED_STEPS = 10
+# Gen I's Champion trainer class, the rival's last appearance. The Elite Four's are events.ELITE_FOUR.
+CHAMPION_CLASS = 43
 
 
 def search_expected(chance, maps=0, odds=1.0, needed=1.0, per_map=DECISIONS_PER_MAP, per_battle=DECISIONS_PER_BATTLE):
@@ -113,6 +116,23 @@ class WildOdds:
         base = sum(chance * self.data.species[species]['base_exp']
                    for (_, species), chance in zip(table['slots'], GEN1_SLOTS)) / sum(GEN1_SLOTS)
         return base * top / 7
+
+    @cached_property
+    def league_experience(self):
+        """The experience one League run pays in all: the Elite Four's Pokémon and the mean of the
+        Champion's three parties, at base experience times level over 7, and half again for a trainer's
+        Pokémon. None when the cartridge's trainer table lacks a League party. Read once, as the
+        cartridge's trainer table never changes."""
+        from ..events import ELITE_FOUR
+
+        def paid(party):
+            return sum(self.data.species[mon['species']]['base_exp'] * mon['level'] / 7 for mon in party) * 1.5
+        trainers = self.data.trainers.values()
+        elite = [paid(trainer['party']) for trainer in trainers if trainer['class'] in ELITE_FOUR]
+        champion = [paid(trainer['party']) for trainer in trainers if trainer['class'] == CHAMPION_CLASS]
+        if len(elite) != len(ELITE_FOUR) or not champion:
+            return None
+        return sum(elite) + sum(champion) / len(champion)
 
     def cast(self, rod, map_id, species):
         """The percent of casts of ``rod``, such as 'SUPER_ROD', that hook ``species`` on ``map_id``, and
