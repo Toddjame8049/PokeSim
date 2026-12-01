@@ -180,6 +180,29 @@ def test_a_withdraw_on_the_cartridge_never_reads_a_slot_mid_write():
     assert len(party) == before + 1
 
 
+@needs_saffron
+def test_the_withdraw_confirm_never_sees_the_party_that_stands_in():
+    # Core's WithdrawPokemon confirms on the raw party and box counts, and pret's RemovePokemon takes the
+    # copy out of the box only after _MoveMon has written its level. So on every frame the confirm holds,
+    # the party read is whole and holds the copy. The Day Care take confirms by identity through Core's
+    # own party read, which has no stand-in. The policy decides again only after the shortcut settles,
+    # so it never reads the party that stands in as a withdraw that did not happen.
+    from types import SimpleNamespace
+    from pokecore.shortcuts.actions import WithdrawPokemon
+    confirm = WithdrawPokemon(0, version='red')
+    frames = saffron_withdraw()
+    _, memory = next(frames)
+    confirm.before = (memory[ram.W_PARTY_COUNT], memory[ram.W_BOX_COUNT])
+    confirmed = 0
+    for frame, memory in frames:
+        party = ram.read_snapshot(memory, frame).party
+        if confirm.effect(SimpleNamespace(memory=memory)):
+            confirmed += 1
+            assert len(party) == confirm.before[0] + 1, f'frame {frame}'
+        torn = memory.torn_party_reads if hasattr(memory, 'torn_party_reads') else 0
+    assert confirmed and torn >= 10
+
+
 def repeat_of(species, held, catch_goal=1):
     """A Collection running a repeat catch of ``species`` that started with ``held`` copies."""
     from pokesim.policies.collection import Collection
