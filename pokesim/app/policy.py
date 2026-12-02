@@ -181,6 +181,8 @@ ROUTE_ACTIONS = {
     ('PATCH', '/api/v1/adventures/{aid}'): 'adventure.own',
     ('PATCH', '/api/v1/adventures/{aid}/play'): 'adventure.manage',
     ('PATCH', '/api/v1/adventures/{aid}/speed'): 'adventure.manage',
+    ('GET', '/api/v1/adventures/{aid}/strategy'): 'adventure.watch',
+    ('PATCH', '/api/v1/adventures/{aid}/strategy'): 'adventure.manage',
     ('GET', '/api/v1/settings'): 'library.read',
     ('PATCH', '/api/v1/settings'): 'library.settings',
     ('GET', '/api/v1/portraits'): 'library.read',

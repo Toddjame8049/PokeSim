@@ -55,6 +55,7 @@ class SimulationSettings:
     starter: str = 'random'
     speed: float = 1
     policy: str = 'strategic'
+    strategy: dict | None = None
     palette: str = 'original'
     viewer_only: bool = False
     league_rewards: bool = False
@@ -103,6 +104,13 @@ class SimulationSettings:
             raise ValueError('Unknown simulation policy')
         from ..cartridges import identify, validate_starter
         cartridge = identify(Path(self.rom_path).read_bytes())
+        from ..strategy import normalize_strategy_settings
+        try:
+            strategy = normalize_strategy_settings(self.strategy,
+                                                    game_version=cartridge.version if cartridge else None)
+        except ValueError as error:
+            raise ValueError(str(error)) from error
+        object.__setattr__(self, 'strategy', strategy)
         validate_starter(self.starter, cartridge.version if cartridge else None)
         if self.randomizer:
             if cartridge is None:

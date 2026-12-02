@@ -185,8 +185,8 @@ class Manager:
         self.leases = Leases(self)
 
     @staticmethod
-    def validate_adventure_settings(values):
-        allowed = {'trainer_name', 'rival_name', 'speed', 'starter', 'policy', 'auto_start', 'seed', 'fast_text', 'battle_animations',
+    def validate_adventure_settings(values, game_version=None):
+        allowed = {'trainer_name', 'rival_name', 'speed', 'starter', 'policy', 'strategy', 'auto_start', 'seed', 'fast_text', 'battle_animations',
                    'autosave_seconds', 'keep_autosaves', 'stream_fps', 'viewer_only', 'league_rewards',
                    'mew_event', 'celebi_event', 'extra_store_items', 'fair_wild_dvs', 'legendary_return_steps', 'event_return_steps', 'mew_return_steps',
                    'fossil_preference', 'dojo_preference', 'event_retention_days', 'palette', 'randomizer', 'nicknames'}
@@ -195,7 +195,12 @@ class Manager:
         values = without_retired(values) if isinstance(values, dict) else values
         if not isinstance(values, dict) or not set(values) <= allowed:
             raise Conflict('Unsupported adventure settings')
-        result = {'starter': 'random', 'policy': 'strategic', 'auto_start': False, **values}
+        result = {'starter': 'random', 'policy': 'strategic', 'strategy': None, 'auto_start': False, **values}
+        from ..strategy import normalize_strategy_settings
+        try:
+            result['strategy'] = normalize_strategy_settings(result['strategy'], game_version=game_version)
+        except ValueError as exc:
+            raise Conflict(str(exc)) from exc
         from .validation import validate_trainer_name
         for name in ('trainer_name', 'rival_name'):
             if name in result:
@@ -995,7 +1000,9 @@ def create_app(manager, shutdown=lambda: None):
     inbox_module.install(app, manager)
 
     def listed(row, actor):
-        return {**row, 'resources': manager.supervisor.resources(row['id']), 'access': policy.adventure_role(actor, row)}
+        from ..strategy import explain_strategy_mode
+        return {**row, 'resources': manager.supervisor.resources(row['id']), 'access': policy.adventure_role(actor, row),
+                'strategy': explain_strategy_mode(row['settings'].get('strategy'), game_version=row['version'])}
 
     def problems_for(actor, rows):
         """The watchdog's problems `actor` may read. `rows` are the adventures they can see."""
@@ -1016,6 +1023,35 @@ def create_app(manager, shutdown=lambda: None):
     @app.get('/api/v1/adventures/{aid}')
     def adventure(aid: str, request: Request):
         return listed(manager.registry.adventure(aid), request.state.actor)
+
+    @app.get('/api/v1/adventures/{aid}/strategy')
+    def strategy(aid: str):
+        from ..strategy import explain_strategy_mode
+        row = manager.registry.adventure(aid)
+        return explain_strategy_mode(row['settings'].get('strategy'), game_version=row['version'])
+
+    @app.patch('/api/v1/adventures/{aid}/strategy')
+    async def edit_strategy(aid: str, request: Request):
+        manager.check_available()
+        from ..strategy import explain_strategy_mode, normalize_strategy_settings
+        row = manager.registry.adventure(aid)
+        if row['state'] == 'running':
+            raise Conflict('Stop the adventure before changing its strategy mode')
+        data = await json_body(request)
+        if set(data) == {'mode'}:
+            value = {'version': 1, 'mode': data['mode']}
+        elif set(data) == {'strategy'}:
+            value = data['strategy']
+        else:
+            raise Conflict('Send mode or strategy settings only')
+        try:
+            strategy_settings = normalize_strategy_settings(value, game_version=row['version'])
+        except ValueError as exc:
+            raise Conflict(str(exc)) from exc
+        settings = manager.validate_adventure_settings({**row['settings'], 'strategy': strategy_settings})
+        result = manager.registry.update(aid, settings=settings)
+        result['strategy'] = explain_strategy_mode(strategy_settings, game_version=row['version'])
+        return result
 
     def shelf(request):
         """Whose adventures the Library shelf lists: a member's own under accounts, otherwise everyone's."""
@@ -1069,6 +1105,7 @@ def create_app(manager, shutdown=lambda: None):
     async def create(request: Request):
         manager.check_available()
         data = await json_body(request)
+        rom = next((row for row in manager.registry.roms() if row['id'] == data.get('rom_id')), None)
         settings = manager.validate_adventure_settings({
             'trainer_name': data.get('trainer_name', ''),
             'rival_name': data.get('rival_name', ''),
@@ -1087,7 +1124,8 @@ def create_app(manager, shutdown=lambda: None):
             'mew_return_steps': data.get('mew_return_steps', 1000000),
             'fossil_preference': data.get('fossil_preference', 'auto'),
             'dojo_preference': data.get('dojo_preference', 'auto'),
-        })
+            **({'strategy': data['strategy']} if 'strategy' in data else {}),
+        }, game_version=rom.get('version') if rom else None)
         # The registry refuses a ROM that is not on the Library shelf.
         return manager.registry.create(data.get('name', ''), data.get('rom_id', ''), settings,
                                        data.get('request_id', identifier()), owner=owner_of(request))
@@ -1174,7 +1212,7 @@ def create_app(manager, shutdown=lambda: None):
             if adventure['state'] == 'running' and set(changes) - {'auto_start', 'speed', 'palette', 'fair_wild_dvs'}:
                 raise Conflict('Stop the adventure before changing these settings')
             previous = adventure['settings']
-            values['settings'] = manager.validate_adventure_settings({**previous, **changes})
+            values['settings'] = manager.validate_adventure_settings({**previous, **changes}, adventure['version'])
             from .validation import validate_generation_settings
             validate_generation_settings(values['settings'], adventure['version'])
         result = manager.registry.update(aid, **values) if values else adventure
@@ -1195,7 +1233,7 @@ def create_app(manager, shutdown=lambda: None):
         adventure = manager.registry.adventure(aid)
         if manager.coordinator.reserved(aid):
             raise Conflict('Settings are frozen until the trade is resolved')
-        settings = manager.validate_adventure_settings({**adventure['settings'], **changes})
+        settings = manager.validate_adventure_settings({**adventure['settings'], **changes}, adventure['version'])
         result = manager.registry.update(aid, settings=settings)
         result['play_pending'] = await asyncio.to_thread(manager.supervisor.push_play, aid)
         return result
@@ -1210,7 +1248,7 @@ def create_app(manager, shutdown=lambda: None):
         adventure = manager.registry.adventure(aid)
         if manager.coordinator.reserved(aid):
             raise Conflict('Settings are frozen until the trade is resolved')
-        settings = manager.validate_adventure_settings({**adventure['settings'], 'speed': data['speed']})
+        settings = manager.validate_adventure_settings({**adventure['settings'], 'speed': data['speed']}, adventure['version'])
         result = manager.registry.update(aid, settings=settings)
         result['pace_pending'] = await asyncio.to_thread(manager.supervisor.push_speed, aid)
         return result

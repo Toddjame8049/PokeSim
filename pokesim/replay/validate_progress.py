@@ -21,6 +21,7 @@ def run(rom, checkpoint, frames):
     from pokesim.events import RunMemory, diff
     from pokesim.policies.strategic import StrategicPolicy
     from pokesim.ram import read_snapshot
+    from pokesim.replay.state_report import report as state_report
     metadata = CheckpointStore(checkpoint.parent).checkpoint_metadata(checkpoint)
     if not metadata:
         raise ValueError('A checkpoint manifest is required for a faithful replay')
@@ -61,6 +62,7 @@ def run(rom, checkpoint, frames):
         with open_state(checkpoint) as stream:
             pb.load_state(stream)
         first = previous = read_snapshot(pb.memory, frame)
+        event_log = []
         while frame - start < frames:
             snapshot = read_snapshot(pb.memory, frame)
             if full_recovery is None and snapshot.party and all(
@@ -71,6 +73,10 @@ def run(rom, checkpoint, frames):
             new = diff(previous, snapshot, memory)
             pending = [event for event in new if event.still is not None]
             events += [event for event in new if event.still is None]
+            event_log.extend({
+                'frame': frame - start, 'type': event.type, 'title': event.title,
+                'body': event.body, 'map': snapshot.map_name,
+            } for event in events)
             achievements.extend({'frame': frame - start, 'type': event.type, 'title': event.title}
                                 for event in events if event.type not in ('playtime', 'release', 'blackout', 'seen'))
             previous = snapshot
@@ -95,8 +101,13 @@ def run(rom, checkpoint, frames):
                 'first_fully_restored_party': full_recovery,
                 'initial_party': [(mon.name, mon.level, mon.experience) for mon in first.party],
                 'final_party': [(mon.name, mon.level, mon.experience) for mon in final.party],
+                'initial_state': state_report(first), 'final_state': state_report(final),
                 'initial_items': list(first.items), 'final_items': list(final.items),
                 'achievements': achievements, 'mode_frames': counts,
+                'event_log': event_log,
+                'blackouts': [event for event in event_log if event['type'] == 'blackout'],
+                'battle_outcomes': [event for event in event_log
+                                    if event['type'] in ('badge', 'trainer', 'champion')],
                 'progress_samples': progress_samples,
                 'history': policy.collection.history,
                 'director': policy.collection.director.state_dict(),
