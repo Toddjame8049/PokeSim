@@ -10,11 +10,15 @@ inspect checkpoints without constructing a second game-state model.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Iterable, Mapping
 
 from ..battle_power import battle_power
+from ..pokemon import TYPES, stored_strength
+from ..strategy_data import MOVES, SPECIES
 from ..planning.readiness import READY, READY_HP
+from ..policies.battle import HM_MOVES, effectiveness
+from ..policies.collection import EVOS
 from .mode import ORIGINAL_MODE, STRATEGIC_TRAINER_MODE
 
 CAPABLE_LEVEL_MARGIN = 0
@@ -50,8 +54,24 @@ def _coverage(mon):
     explicit = _sequence(_value(mon, 'coverage'))
     if explicit:
         return frozenset(str(item).upper() for item in explicit)
-    move_types = _sequence(_value(mon, 'move_types'))
-    return frozenset(str(item).upper() for item in move_types)
+    moves, pp = _sequence(_value(mon, 'moves')), _sequence(_value(mon, 'pp'))
+    covered = set(str(item).upper() for item in _sequence(_value(mon, 'move_types')))
+    for mid, remaining in zip(moves, pp):
+        move = MOVES.get(mid)
+        if remaining and move and (move.get('power') or move.get('name') in {'SEISMIC_TOSS', 'NIGHT_SHADE', 'SONICBOOM', 'DRAGON_RAGE', 'SUPER_FANG', 'PSYWAVE'}):
+            covered.add(TYPES.get(move['type'], f'TYPE_{move["type"]}').upper())
+    return frozenset(covered)
+
+
+def _usable_moves(mon):
+    moves, pp = _sequence(_value(mon, 'moves')), _sequence(_value(mon, 'pp'))
+    if not pp:
+        return ()
+    names = []
+    for mid, remaining in zip(moves, pp):
+        if remaining and mid in MOVES:
+            names.append(str(MOVES[mid].get('name', f'MOVE_{mid}')))
+    return tuple(names)
 
 
 def _roles(mon):
@@ -60,8 +80,50 @@ def _roles(mon):
 
 def _usable_pp(mon):
     pp = _sequence(_value(mon, 'pp'))
-    moves = _sequence(_value(mon, 'moves'))
-    return sum(max(0, int(value)) for value in pp if isinstance(value, (int, float))) if pp else len(moves)
+    if not pp:
+        return None
+    return sum(max(0, int(value)) for value in pp if isinstance(value, (int, float)))
+
+
+def _evolution_opportunities(mon):
+    species = _value(mon, 'species')
+    return tuple({'species': row['species'], 'method': row['method'], 'requirement': row.get('requirement')}
+                 for row in EVOS.get(species, ()))
+
+
+def _derived_roles(mon):
+    roles = set(_roles(mon))
+    for typ in _value(mon, 'types', ()) or ():
+        roles.add(f'type:{TYPES.get(typ, f"TYPE_{typ}").lower()}')
+    for mid, remaining in zip(_sequence(_value(mon, 'moves')), _sequence(_value(mon, 'pp'))):
+        if not remaining or mid not in MOVES:
+            continue
+        if mid in HM_MOVES:
+            roles.add(f'hm:{MOVES[mid]["name"].lower()}')
+        if MOVES[mid].get('power'):
+            roles.add('fighter')
+    if _evolution_opportunities(mon):
+        roles.add('evolution')
+    return frozenset(roles)
+
+
+def _replacement_benefit(candidate, members, coverage, offensive):
+    replaceable = [member for member in members if not member.protected]
+    if not replaceable:
+        return 0.0
+    best = None
+    for member in replaceable:
+        remaining = [row for row in members if row is not member]
+        remaining_roles = {role for row in remaining for role in row.roles}
+        remaining_offense = {typ for row in remaining for typ in row.offensive_coverage}
+        lost_roles = set(member.roles) - remaining_roles - set(candidate.roles)
+        new_roles = (remaining_roles | set(candidate.roles)) - set(coverage)
+        new_offense = (remaining_offense | set(candidate.offensive_coverage)) - set(offensive)
+        capable_delta = int(candidate.capable_fighter) - int(member.capable_fighter)
+        score = len(new_roles) + len(new_offense) + capable_delta - 2 * len(lost_roles)
+        score += (candidate.battle_effectiveness - member.battle_effectiveness) / 100
+        best = score if best is None else max(best, score)
+    return round(best, 4)
 
 
 @dataclass(frozen=True)
@@ -70,14 +132,17 @@ class PokemonEvaluation:
     species: Any
     level: int
     battle_effectiveness: float
-    matchup_readiness: float
-    usable_pp: int
-    hp_ratio: float
+    matchup_readiness: float | None
+    usable_pp: int | None
+    usable_moves: tuple[str, ...]
+    hp_ratio: float | None
     offensive_coverage: tuple[str, ...]
     roles: tuple[str, ...]
     evolution_potential: float
+    evolution_opportunities: tuple[Any, ...]
     training_investment: float
     training_cost: float
+    training_cost_basis: str
     capable_fighter: bool
     protected: bool
     source: str
@@ -103,6 +168,7 @@ class TeamEvaluation:
     role_coverage: tuple[str, ...] = ()
     offensive_coverage: tuple[str, ...] = ()
     defensive_weaknesses: tuple[str, ...] = ()
+    missing_roles: tuple[str, ...] = ()
     duplicate_species: tuple[Any, ...] = ()
     protected_members: tuple[Any, ...] = ()
     pc_alternatives: tuple[PokemonEvaluation, ...] = ()
@@ -115,38 +181,135 @@ class TeamEvaluation:
         return asdict(self)
 
 
+def _team_weaknesses(members):
+    """Return attack types that are weaknesses for every known team member."""
+    typed = [tuple(_value(mon, 'types')) for mon in members if _value(mon, 'types')]
+    if not typed:
+        return ()
+    attack_types = sorted({move.get('type') for move in MOVES.values() if move.get('power')})
+    weak = []
+    for attack_type in attack_types:
+        if all(effectiveness(attack_type, types) > 1 for types in typed):
+            weak.append(TYPES.get(attack_type, f'TYPE_{attack_type}').upper())
+    return tuple(weak)
+
+
+def _snapshot_mon(mon):
+    data = dict(mon) if isinstance(mon, Mapping) else asdict(mon)
+    if not data.get('types'):
+        data['types'] = tuple(SPECIES.get(data.get('species'), {}).get('types', ()))
+    if not data.get('dvs') or not data.get('stat_exp'):
+        return data
+    data['types'] = tuple(data.get('types') or SPECIES.get(data.get('species'), {}).get('types', ()))
+    strength = stored_strength(data)
+    stats = strength.get('calculated_stats') or {}
+    if 'HP' in stats:
+        data['max_hp'] = stats['HP']
+    data.update({key.lower(): value for key, value in stats.items() if key != 'HP'})
+    data['battle_power'] = strength.get('power')
+    return data
+
+
+def evaluate_snapshot(snapshot, *, game_version='red', opponent_bit=None, knowledge_priors=()):
+    """Adapt an existing Red snapshot into the advisory evaluator.
+
+    The adapter is read-only.  It asks the existing readiness and PC-worth
+    code for their current views and never mutates the snapshot or storage.
+    """
+    if game_version != 'red':
+        return TeamEvaluation(STRATEGIC_TRAINER_MODE, game_version, False,
+                              explanation='Strategic Trainer evaluation is available only for Pokemon Red.')
+    from ..policies.team import OPPONENTS, next_opponent, readiness, release_rated, stays_in_party
+
+    bit = opponent_bit or next_opponent(snapshot)
+    readiness_report = readiness(snapshot, bit)
+    opponent_level = OPPONENTS.get(bit, ('unknown', '', 0))[2]
+    party = []
+    party_moves = [set(_sequence(_value(mon, 'moves'))) for mon in snapshot.party]
+    for index, mon in enumerate(snapshot.party):
+        row = _snapshot_mon(mon)
+        member = next((item for item in readiness_report.get('members', ()) if item.get('index') == index), None)
+        if member is not None:
+            row['matchup_readiness'] = member.get('score')
+            row['usable_pp'] = member.get('pp')
+        row['protected'] = stays_in_party(snapshot, mon)
+        hm_moves = set(_sequence(_value(mon, 'moves'))) & HM_MOVES
+        row['hm_protected'] = bool(hm_moves and any(hm_moves - other for j, other in enumerate(party_moves) if j != index))
+        party.append(row)
+    storage = [_snapshot_mon(mon) for mon in snapshot.storage_entries()]
+    try:
+        rated = release_rated(snapshot)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        rated = ()
+    rated_by_slot = {row.entry.slot: row for row in rated}
+    for row, mon in zip(storage, snapshot.storage_entries()):
+        rated_row = rated_by_slot.get((_value(mon, 'box'), _value(mon, 'position')))
+        if rated_row is not None:
+            row['pc_score'] = rated_row.score
+            row['pc_status'] = rated_row.status
+            row['protected'] = rated_row.status != 'spare'
+            row['pc_reason'] = rated_row.reason
+    result = evaluate_team(
+        party=party, storage=storage, game_version=game_version, opponent_level=opponent_level,
+        required_roles=('fighter',), knowledge_priors=knowledge_priors)
+    return replace(
+        result,
+        defensive_weaknesses=_team_weaknesses(party),
+        explanation=f'{result.explanation} Existing readiness: {readiness_report.get("status", "unknown")}. '
+                    f'Existing opponent: {readiness_report.get("opponent", "unknown")}.')
+
+
 def _evaluate(mon, index, source, opponent_level, required_roles, knowledge_priors=()):
     level = int(_number(_value(mon, 'level'), 0))
-    hp = _number(_value(mon, 'hp'), 1)
-    max_hp = max(1.0, _number(_value(mon, 'max_hp'), hp or 1))
-    hp_ratio = max(0.0, min(1.0, hp / max_hp))
-    readiness = _number(_value(mon, 'matchup_readiness', _value(mon, 'readiness_score')), 0.0)
+    hp_value, max_hp_value = _value(mon, 'hp'), _value(mon, 'max_hp')
+    hp_ratio = None
+    if isinstance(hp_value, (int, float)) and isinstance(max_hp_value, (int, float)) and max_hp_value > 0:
+        hp_ratio = max(0.0, min(1.0, hp_value / max_hp_value))
+    readiness_value = _value(mon, 'matchup_readiness', _value(mon, 'readiness_score'))
+    readiness = float(readiness_value) if isinstance(readiness_value, (int, float)) else None
     power = _power(mon)
     pp = _usable_pp(mon)
+    usable_moves = _usable_moves(mon)
     coverage = _coverage(mon)
-    roles = _roles(mon)
-    evolution = _number(_value(mon, 'evolution_potential'), 0.0)
+    roles = _derived_roles(mon)
+    evolution_opportunities = _evolution_opportunities(mon)
+    evolution = _number(_value(mon, 'evolution_potential'), float(len(evolution_opportunities)))
     training = _number(_value(mon, 'training_investment'), sum(_sequence(_value(mon, 'stat_exp'))))
-    cost = max(0.0, opponent_level - level) + max(0.0, READY - readiness) / 10
+    cost = max(0.0, opponent_level - level)
+    if readiness is not None:
+        cost += max(0.0, READY - readiness) / 10
     reasons = []
     if level < opponent_level:
         reasons.append('below the upcoming opponent level')
-    if hp_ratio < READY_HP:
+    if hp_ratio is None:
+        reasons.append('HP data is unavailable')
+    elif hp_ratio < READY_HP:
         reasons.append('below the existing HP readiness threshold')
-    if pp == 0:
+    if pp is None:
+        reasons.append('PP data is unavailable')
+    elif pp == 0:
         reasons.append('has no usable PP')
-    if readiness and readiness < READY:
+    if readiness is None:
+        reasons.append('matchup readiness is unavailable')
+    elif readiness < READY:
         reasons.append('below the existing matchup readiness threshold')
     prior = sum(_number(row.get('weight'), 0) for row in knowledge_priors
                 if isinstance(row, Mapping) and row.get('species') == _value(mon, 'species')
                 and row.get('validation_status') == 'verified')
-    capable = (level >= opponent_level + CAPABLE_LEVEL_MARGIN and hp_ratio >= READY_HP
-               and pp > 0 and power + prior > 0 and (readiness >= READY or not readiness))
+    capable = (hp_ratio is not None and hp_ratio >= READY_HP and pp is not None and pp > 0
+               and power + prior > 0 and readiness is not None and readiness >= READY)
     protected = bool(_value(mon, 'protected')) or bool(_value(mon, 'starter')) or bool(_value(mon, 'hm_protected'))
     return PokemonEvaluation(
-        index, _value(mon, 'species'), level, round(power + prior, 4), readiness, pp, round(hp_ratio, 4),
-        tuple(sorted(coverage)), tuple(sorted(roles)), evolution, training, round(cost, 4), capable,
-        protected, source, tuple(reasons))
+        index=index, species=_value(mon, 'species'), level=level,
+        battle_effectiveness=round(power + prior, 4), matchup_readiness=readiness,
+        usable_pp=pp, usable_moves=usable_moves,
+        hp_ratio=None if hp_ratio is None else round(hp_ratio, 4),
+        offensive_coverage=tuple(sorted(coverage)), roles=tuple(sorted(roles)),
+        evolution_potential=evolution, evolution_opportunities=evolution_opportunities,
+        training_investment=training, training_cost=round(cost, 4),
+        training_cost_basis=str(_value(mon, 'training_cost_basis', 'estimated_levels_and_readiness')),
+        capable_fighter=capable, protected=protected, source=source,
+        reasons=tuple(reasons))
 
 
 def evaluate_team(*, party: Iterable[Any], storage: Iterable[Any] = (), mode: str = STRATEGIC_TRAINER_MODE,
@@ -161,6 +324,8 @@ def evaluate_team(*, party: Iterable[Any], storage: Iterable[Any] = (), mode: st
     if game_version not in (None, 'red'):
         return TeamEvaluation(mode, game_version, False,
                               explanation='Strategic Trainer evaluation is available only for Pokemon Red.')
+    party = tuple(party)
+    storage = tuple(storage)
     priors = tuple(knowledge_priors)
     members = tuple(_evaluate(mon, i, 'party', opponent_level, required_roles, priors)
                     for i, mon in enumerate(party))
@@ -175,26 +340,45 @@ def evaluate_team(*, party: Iterable[Any], storage: Iterable[Any] = (), mode: st
     protected = tuple(member.species for member in members if member.protected)
     capable = sum(member.capable_fighter for member in members)
     recommendations = []
+    candidate_benefits = tuple(
+        _replacement_benefit(candidate, members, coverage, offensive)
+        for candidate in alternatives)
+    candidate_improvements = tuple(
+        round(
+            len((set(candidate.roles) | set(coverage)) - set(coverage))
+            + len((set(candidate.offensive_coverage) | set(offensive)) - set(offensive)), 4)
+        for candidate in alternatives)
+    seen_recommendations = set()
     for role in missing:
-        candidates = [candidate for candidate in alternatives if role in candidate.roles]
+        candidates = [candidate for candidate in alternatives if role in candidate.roles and not candidate.protected]
         if candidates:
-            candidate = max(candidates, key=lambda row: (row.battle_effectiveness, -row.training_cost, str(row.species)))
-            recommendations.append(AdvisoryRecommendation(
-                'pc_replacement', candidate.species, f'adds missing role {role}',
-                candidate.training_cost, round(candidate.battle_effectiveness, 4)))
-    for candidate in alternatives:
-        improvement = len((set(candidate.roles) | set(coverage)) - set(coverage))
-        if improvement and candidate.species not in duplicates:
-            recommendations.append(AdvisoryRecommendation(
-                'training_opportunity', candidate.species, 'adds role coverage without duplicating the party',
-                candidate.training_cost, float(improvement)))
+            candidate_index = alternatives.index(max(candidates, key=lambda row: (
+                row.battle_effectiveness, -row.training_cost, str(row.species))))
+            candidate = alternatives[candidate_index]
+            recommendation_key = ('pc_replacement', candidate.species, role)
+            if recommendation_key not in seen_recommendations:
+                seen_recommendations.add(recommendation_key)
+                recommendations.append(AdvisoryRecommendation(
+                    'pc_replacement', candidate.species, f'adds missing role {role}',
+                    candidate.training_cost, round(candidate.battle_effectiveness, 4)))
+    for candidate_index, candidate in enumerate(alternatives):
+        improvement = candidate_improvements[candidate_index]
+        benefit = candidate_benefits[candidate_index]
+        existing_species = species_counts.get(candidate.species, 0)
+        if (improvement and benefit > 0 and not candidate.protected and
+                (not existing_species or candidate.battle_effectiveness > max(
+                (member.battle_effectiveness for member in members if member.species == candidate.species), default=0))):
+            recommendation_key = ('training_opportunity', candidate.species)
+            if recommendation_key not in seen_recommendations:
+                seen_recommendations.add(recommendation_key)
+                recommendations.append(AdvisoryRecommendation(
+                    'training_opportunity', candidate.species, 'adds role coverage without duplicating the party',
+                    candidate.training_cost, float(improvement)))
     recommendations.sort(key=lambda row: (-row.benefit, row.estimated_cost, str(row.species)))
     return TeamEvaluation(
         mode, game_version, True, members, capable, tuple(sorted(coverage, key=str)),
-        tuple(sorted(offensive, key=str)), missing, duplicates, protected, alternatives,
-        tuple((candidate.species, round(len(set(candidate.roles) - set(coverage)), 4))
-              for candidate in alternatives),
-        tuple((candidate.species, round(candidate.battle_effectiveness - min(
-            (member.battle_effectiveness for member in members if not member.protected), default=0), 4))
-              for candidate in alternatives), tuple(recommendations[:MAX_RECOMMENDATIONS]),
+        tuple(sorted(offensive, key=str)), _team_weaknesses(tuple(party)), missing, duplicates, protected, alternatives,
+        tuple((candidate.species, candidate_improvements[i]) for i, candidate in enumerate(alternatives)),
+        tuple((candidate.species, candidate_benefits[i]) for i, candidate in enumerate(alternatives)),
+        tuple(recommendations[:MAX_RECOMMENDATIONS]),
         f'{capable} capable fighter(s), {len(coverage)} role(s), {len(missing)} missing role(s).')

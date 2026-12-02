@@ -13,6 +13,7 @@ from .team_evaluation import (
     PokemonEvaluation,
     TeamEvaluation,
     evaluate_team,
+    evaluate_snapshot,
 )
 
 __all__ = [
@@ -26,4 +27,5 @@ __all__ = [
     'PokemonEvaluation',
     'TeamEvaluation',
     'evaluate_team',
+    'evaluate_snapshot',
 ]

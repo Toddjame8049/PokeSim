@@ -19,11 +19,11 @@ Original mode returns an empty advisory result and does not load strategic knowl
   `READY = 75` from [readiness.py](../pokesim/planning/readiness.py).
 - `hp_ratio` is `hp / max_hp`, bounded to 0 through 1. The existing `READY_HP = 0.5` threshold is
   reused.
-- Usable PP is the sum of supplied current PP. When PP is absent, the move count is used only as a
-  snapshot fallback.
-- A capable fighter has sufficient level for the requested opponent, at least half HP, usable PP,
-  positive battle effectiveness, and readiness at or above the existing threshold when readiness
-  is supplied.
+- Usable PP is the sum of supplied current PP. Missing PP remains unknown and does not qualify as
+  healthy or capable. `usable_moves` reports the names of moves whose current PP is positive.
+- A capable fighter requires known HP at or above `READY_HP`, known positive usable PP, positive
+  battle effectiveness, and known matchup readiness at or above `READY`. Level difference is an
+  explanation and cost signal only. It is not a hard equality or capability gate.
 - Role coverage is the union of explicitly supplied roles. Offensive coverage is the union of
   explicitly supplied move coverage. No new type or move table is created.
 - Training cost is the level deficit plus one tenth of the readiness deficit.
@@ -72,10 +72,10 @@ a Strategic Trainer gameplay result.
 
 ## Remaining limitations
 
-- Role and move coverage annotations are not yet produced by the evaluator. Existing mechanical data
-  remains authoritative and must be supplied by a future integration layer.
-- PC worth is not changed or duplicated. A future recommendation adapter must call the existing
-  [PC worth oracle](../pokesim/pcvalue.py) before offering an acquisition or release.
+- The Phase 4B adapter now supplies types, usable moves, readiness, evolution opportunities, and
+  existing PC worth rows from the current state and policy modules. Missing fields remain unknown.
+- PC worth is not changed or duplicated. The adapter calls the existing team release oracle before
+  marking storage members protected or available for advice.
 - No automatic recommendation execution is implemented.
 - Upstream comparison remains the Phase 3 documented blocker because outbound repository access was
   unavailable. No upstream code was copied.
