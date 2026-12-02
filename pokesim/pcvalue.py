@@ -46,6 +46,28 @@ WEIGHTS = {
     'caught': 0,        # caught by the player, or traded from a linked adventure
     'favor': 2,         # Favor shiny or Favor DVs multiplies that part
 }
+# The legendary birds, Mewtwo and Mew, the legendary beasts, Lugia, Ho-Oh and Celebi.
+LEGENDARY_DEX = frozenset({144, 145, 146, 150, 151, 243, 244, 245, 249, 250, 251})
+
+
+def held_origin(dex, *, reward=False, gift=False, stranger=False):
+    """The origin a copy of ``dex`` carries in the PC (WEIGHTS): a League ``reward``, a legendary, a
+    ``gift`` the cartridge gave, a trade from a ``stranger`` (a trainer not linked) or a catch.
+
+    Both generations' rows ask it for each held copy (release.py in each generation), and every rating
+    of a copy not held yet asks it too: the wild battle, the trade score and the incoming trade's
+    accept check. A copy rated with another origin than the one it carries once held ranks apart from
+    where the PC puts it: a wild Crystal copy rated as a gift was refused for its 80 points, and a
+    trade rated as a stranger's was kept for its 60 and released at the next visit. A cable arrival's
+    trainer joins the partners (trade/partners.py), so a copy not held yet is never a stranger's, and a
+    reward is the adventure's own (rewards.marks)."""
+    if reward:
+        return 'reward'
+    if dex in LEGENDARY_DEX:
+        return 'legendary'
+    if gift:
+        return 'gift'
+    return 'traded' if stranger else 'caught'
 # Breeding stock and offered trade partners hold a plan role for at most this many copies of a
 # species, so a breeding plan cannot pin a whole box.
 ROLE_COPIES = 2
@@ -95,6 +117,31 @@ class Entry:
     @property
     def dex(self):
         return self.group[0]
+
+
+UNOWN = 201
+
+
+def group(dex, dvs):
+    """The group a copy of ``dex`` with ``dvs`` is rated in (Entry.group): its Pokédex number, and for an
+    Unown the letter its DVs give, 1 for A to 26 for Z (pret GetUnownLetter). An Unown without DVs has
+    no letter, 0, and verdict refuses it."""
+    if dex != UNOWN or len(dvs) != 5:
+        return (dex, 0)
+    attack, defense, speed, special = dvs[1:]
+    first, second = attack << 4 | defense, speed << 4 | special
+    value = ((first & 0x60) << 1) | ((first & 0x06) << 3) | ((second & 0x60) >> 3) | ((second & 0x06) >> 1)
+    return (UNOWN, value // 10 + 1)
+
+
+def incoming(dex, name, level, *, dvs=(), stat_exp=(), gift=False, record=None):
+    """A copy of ``dex`` not held yet, with the group (group) and origin (held_origin) its row carries
+    once held. The wild battle, the trade score and the incoming trade's accept check each rate one.
+    Built any other way, it ranks apart from where the PC puts it: an incoming Unown built as (201, 0)
+    matched no held letter, so each one offered was kept as the "Only copy" and let go at the next visit."""
+    dvs = tuple(dvs or ())
+    return Entry((-1, 0), group(dex, dvs), name, level, dvs=dvs, stat_exp=tuple(stat_exp or ()),
+                 origin=held_origin(dex, gift=gift), record=record)
 
 
 @dataclass(frozen=True)
@@ -493,6 +540,9 @@ def verdict(rows, *, missing=False, needed=0, active_box=None):
         return Worth(True, 'New entry', row.rarity)
     if shiny(row.entry):
         return Worth(True, 'Shiny', row.rarity)
+    if row.entry.group == (UNOWN, 0):
+        # An Unown without DVs names no letter (group), so it is neither a held letter's copy nor a new one.
+        return Worth(False, 'DVs not known')
     if row.reason == UNRATED:
         return Worth(False, UNRATED)
     _, best = held_copies(rows)

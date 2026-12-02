@@ -33,6 +33,17 @@ def _gen2(inventory):
     return inventory.get('cartridge_generation') == 2 or inventory.get('version') in GEN2
 
 
+def arrives_as_gift(mon, inventory):
+    """Whether the PC of ``inventory`` holds the offered ``mon`` as a gift (pcvalue.held_origin).
+
+    Crystal's caught data marks a gift or an event, a trade keeps it, and every Gen II PC reads it
+    (gen2/release.py gift), Gold and Silver too. Red, Blue and Yellow read a gift from the player's own
+    trainer id, so a gift from another adventure arrives there as a catch. A Gold or Silver payload
+    record leaves the caught data out, so a Crystal gift passed on through one is rated here as a catch
+    and held as a gift."""
+    return _gen2(inventory) and (mon.get('caught') or {}).get('location') in ('Gift', 'Event')
+
+
 def inputs(inventory, demand=None):
     """The pcvalue.Inputs for a payload: the version's own rarity, the linked adventures' ``demand``
     by Pokédex number, and in Red, Blue and Yellow the evolution families its Pokédex still needs.
@@ -59,9 +70,9 @@ def experience(mon):
 
 
 def entries(party, stored, line=None):
-    """PC value rows for a payload's party and boxed Pokémon, grouped by Pokédex number. Keep and
-    Never trade lock a Pokémon, and Prefer to trade marks an offered partner. With ``line``, only the
-    Pokémon whose Pokédex number is in it get a row."""
+    """PC value rows for a payload's party and boxed Pokémon, grouped as the PC groups them (pcvalue.group),
+    by Pokédex number and Unown letter. Keep and Never trade lock a Pokémon, and Prefer to trade marks an
+    offered partner. With ``line``, only the Pokémon whose Pokédex number is in it get a row."""
     rows = []
     for index, mon in enumerate([*party, *stored]):
         dex = mon.get('dex') or mon['species']
@@ -69,7 +80,7 @@ def entries(party, stored, line=None):
             continue
         preference = mon.get('trade_preference')
         rows.append(Entry(None if index < len(party) else (mon.get('box', 1), mon.get('position', index)),
-                          (dex, 0), mon.get('name', ''), mon.get('level', 0),
+                          pcvalue.group(dex, tuple(mon.get('dvs') or ())), mon.get('name', ''), mon.get('level', 0),
                           experience(mon), tuple(mon.get('dvs') or ()), tuple(mon.get('stat_exp') or ()),
                           bool(mon.get('egg')), locked=preference in ('locked', 'withdrawn'),
                           stock=preference == 'offered', trade=preference == 'offered', record=mon))
@@ -101,8 +112,8 @@ def gain(inventory, mon):
         return Gain(NEW_ENTRY * len(new), 'New entry', new)
     party = list(inventory.get('party') or ())
     stored = list((inventory.get('storage') or {}).get('pokemon') or ())
-    incoming = Entry((-1, 0), (dex, 0), mon.get('name', ''), mon.get('level', 5), dvs=tuple(mon.get('dvs') or ()),
-                     stat_exp=tuple(mon.get('stat_exp') or ()), origin='traded')
+    incoming = pcvalue.incoming(dex, mon.get('name', ''), mon.get('level', 5), dvs=mon.get('dvs'),
+                                stat_exp=mon.get('stat_exp'), gift=arrives_as_gift(mon, inventory))
     given_inputs = inputs(inventory)
     # The new copy's own rating reads only its species and later stages (pcvalue.family_need), so only
     # their rows are built. The coordinator rates every offer against every linked adventure.
