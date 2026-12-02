@@ -139,7 +139,7 @@ def test_two_rungs_that_offer_one_goal_are_one_offer():
 
 
 def test_cutting_into_the_running_rung_pays_the_interrupt():
-    owner = policy(ladder_rung='hunt')
+    owner = policy(ladder_record='hunt')
     rungs = ladder(owner)
     rungs.offer('hunt', Tier.PROGRESS, values.NEW_ENTRY, 3 * ERRAND_FRAMES, lambda: goal('collection_hunt'))
     # Cheaper by less than the walk back to the hunt, so the hunt goes on.
@@ -191,8 +191,9 @@ def test_a_hunt_with_no_tile_stands_down_instead_of_timing_a_retry(monkeypatch):
     owner.data.maps = {1: {'constant': 'HERE'}}
     owner.collection['target'] = {'species': 7, 'map': 1, 'method': 'grass', 'time': 'any'}
     monkeypatch.setattr(collection, 'encounter_points', lambda *args, **kwargs: [])
-    Goal = lambda *args: SimpleNamespace(key=args[0])  # noqa: E731
-    assert collection.hunt(owner, SimpleNamespace(map=1, x=1, y=1), Goal).key == 'collection_wait'
+    Goal = lambda *args, **kwargs: SimpleNamespace(key=args[0], **kwargs)  # noqa: E731
+    wait = collection.hunt(owner, SimpleNamespace(map=1, x=1, y=1), Goal)
+    assert wait.key == 'collection_wait' and wait.waits
     assert owner.collection['target'] is None and 'attempts' not in owner.collection
     from pokesim.gen2.standdown import hunt_key, standing_down
     assert standing_down(owner, hunt_key(7))
@@ -205,6 +206,25 @@ def real_data(request):
     if not directory:
         pytest.skip('Set GEN2_DATA_DIR to generated local game data')
     return GameData.load(directory, request.param)
+
+
+def test_a_checkpoint_keeps_the_running_rung_so_cutting_in_still_pays(real_data):
+    """The ladder's record, the rung the last decision picked, is saved with the policy, so the first decision
+    after a load still charges INTERRUPT_FRAMES to a rung that cuts into it. A save from before the record reads
+    as none. The pick itself is not saved."""
+    import json
+    from pokesim.gen2.policy import Policy
+    saved = Policy(real_data, starter='cyndaquil')
+    saved.ladder_record = 'hunt'
+    owner = Policy(real_data, starter='cyndaquil')
+    owner.load_state_dict(json.loads(json.dumps(saved.state_dict())))
+    assert getattr(owner, 'ladder_record', None) == 'hunt' and getattr(owner, 'ladder_rung', None) is None
+    rungs = Rungs(owner, SimpleNamespace(map=0))
+    rungs.offer('gift', Tier.PROGRESS, values.NEW_ENTRY, ERRAND_FRAMES, lambda: goal('gift'))
+    assert rungs.candidates[0].interrupt_frames == INTERRUPT_FRAMES
+    older = {key: value for key, value in saved.state_dict().items() if key != 'ladder_record'}
+    owner.load_state_dict(json.loads(json.dumps(older)))
+    assert owner.ladder_record is None
 
 
 def test_puzzle_maps_come_from_the_map_data(real_data):

@@ -859,8 +859,9 @@ class Rungs:
         # Every rung's candidate, the passive and the colliding ones too, for the survey and the catalogue.
         self.candidates, self.passive = [], []
         self.stopped = False
-        # The rung the last decision picked, which any other rung pays INTERRUPT_FRAMES to cut into.
-        self.running = getattr(policy, 'ladder_rung', None)
+        # The ladder's record, the rung the last decision picked, which any other rung pays INTERRUPT_FRAMES
+        # to cut into. A checkpoint keeps it, so the first decision after a load still charges the cut.
+        self.running = getattr(policy, 'ladder_record', None)
         # The next activity a manager set (planning/pin.py). Its rung is asked even below the best tier so
         # far, since the pinned lane ranks it first, and passes the same checks as any other rung.
         self.pin = getattr(policy, 'pin', None)
@@ -1125,6 +1126,7 @@ def journey(policy, snapshot, mem, Goal):
     policy.ladder_hold = goal or None
     if goal:
         policy.ladder_rung, policy.ladder_offers, policy.ladder_pick = None, [], None
+        policy.ladder_record = None
         state['phase'] = 'held'
         return goal
     current_time = ('morning', 'day', 'night')[min(2, mem.byte('wTimeOfDay'))] if hasattr(mem, 'byte') else 'day'
@@ -1215,6 +1217,7 @@ def journey(policy, snapshot, mem, Goal):
         # money. Start that run now, or one decision picks a later goal such as the Tohjo Falls Moon
         # Stone and the next one walks away from it. No rung's goal runs, so none of their writes land.
         policy.ladder_rung, policy.ladder_pick = 'funding', None
+        policy.ladder_record = 'funding'
         state['phase'] = 'funding'
         goal = league_funding(policy, snapshot, Goal)
         frames = LEAGUE_FRAMES + (rungs.travel(goal) if goal is not None else 0)
@@ -1222,7 +1225,7 @@ def journey(policy, snapshot, mem, Goal):
     pick = rungs.decision().pick
     rungs.settle(pick)
     if pick is None:
-        policy.ladder_rung = policy.ladder_pick = None
+        policy.ladder_rung = policy.ladder_pick = policy.ladder_record = None
         if rungs.passive:
             name, passive = rungs.passive[0]
             state['phase'] = name
@@ -1239,6 +1242,7 @@ def journey(policy, snapshot, mem, Goal):
     # the step's ballot carries the offers without their writes.
     pick.commit()
     policy.ladder_rung, policy.ladder_pick = pick.source, pick.candidate.key
+    policy.ladder_record = pick.source
     state['phase'] = pick.source
     goal = pick.goal
     if pick.source in {'breed', 'hatching', 'training'}:
@@ -1261,7 +1265,7 @@ def survey(policy, snapshot, mem, Goal):
     ladder if one does, and the goals the rungs left out for now, each (key, title, Failure). Each rung is
     asked as a decision would ask it and then everything is undone."""
     saved = _save(policy)
-    names = ('ladder_rung', 'ladder_offers', 'ladder_pick', 'ladder_decision', 'ladder_labels', 'ladder_hold',
+    names = ('ladder_rung', 'ladder_record', 'ladder_offers', 'ladder_pick', 'ladder_decision', 'ladder_labels', 'ladder_hold',
              'ladder_skipped', 'collection_decision', 'collection_offers', 'collection_pinned', 'collection_goal')
     kept = {name: getattr(policy, name, _MISSING) for name in names}
     rng = policy.rng.getstate() if hasattr(policy, 'rng') else None
@@ -1594,7 +1598,8 @@ def hunt(policy, snapshot, Goal, target=None, label=None):
         # No tile of its map yields it, so the next pick looks elsewhere until the stand-down ends.
         stand_down(policy, hunt_key(target['species']))
         state['target'] = None
-        return Goal('collection_wait', 'Replan the Pokédex expedition', data.maps[snapshot.map]['constant'], snapshot.x, snapshot.y)
+        return Goal('collection_wait', 'Replan the Pokédex expedition', data.maps[snapshot.map]['constant'], snapshot.x,
+                    snapshot.y, waits=True)
     if mid == snapshot.map:
         candidates = []
         ordered = sorted(points, key=lambda point: (abs(point[0] - snapshot.x) + abs(point[1] - snapshot.y),
@@ -1633,7 +1638,8 @@ def hunt(policy, snapshot, Goal, target=None, label=None):
             # No reachable tile yields it, so the next pick looks elsewhere until the stand-down ends.
             stand_down(policy, hunt_key(target['species']))
             state['target'] = None
-            return Goal('collection_wait', 'Replan the Pokédex expedition', data.maps[snapshot.map]['constant'], snapshot.x, snapshot.y)
+            return Goal('collection_wait', 'Replan the Pokédex expedition', data.maps[snapshot.map]['constant'],
+                        snapshot.x, snapshot.y, waits=True)
         x, y, face = point
     if label is None:
         name = data.species[target['species']]['name']
@@ -1658,7 +1664,7 @@ def unavailable(policy, snapshot, Goal):
     if exhausted(policy, LOADING, LOADING_STEPS):
         return abandon(policy)
     return Goal('collection_wait', 'Wait for the encounter map to finish loading',
-                policy.data.maps[snapshot.map]['constant'], snapshot.x, snapshot.y)
+                policy.data.maps[snapshot.map]['constant'], snapshot.x, snapshot.y, waits=True)
 
 
 def abandon(policy):
