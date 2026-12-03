@@ -445,7 +445,8 @@ FLEE_REASONS = {
 }
 
 
-def useful_capture(snapshot, species, level, required_move=None, keeps=None):
+def useful_capture(snapshot, species, level, required_move=None, keeps=None, *, strategy_mode='original',
+                   candidate=None, protected_species=(), decision=None):
     """Whether an incidental capture is worth a ball.
 
     A field-move carrier and a missing entry keep their own rules. An owned species is caught only
@@ -454,16 +455,32 @@ def useful_capture(snapshot, species, level, required_move=None, keeps=None):
     an owned species is not caught. A missing entry is a keep under that rule anyway.
     """
     known = SPECIES.get(species, {})
+    if strategy_mode == 'strategic_trainer' and not known:
+        if decision is not None:
+            decision({'accepted': False, 'species': species, 'existing_copies': None,
+                      'strategic_benefit': None, 'pc_worth': None,
+                      'exception': 'unknown_encounter',
+                      'reason': 'Reject encounter because species data is unavailable'})
+        return False
     if required_move and required_move in known.get('hms', []):
         return True
     if known.get('dex') not in snapshot.owned:
         team_level = max((p.level for p in snapshot.party), default=1)
         return len(snapshot.party) < 3 or level >= team_level * 0.4
-    return keeps is not None and bool(keeps())
+    pc_worth = keeps is not None and bool(keeps())
+    if strategy_mode == 'strategic_trainer' and candidate is not None:
+        from ..strategy.catching import duplicate_capture_decision
+        advice = duplicate_capture_decision(snapshot, candidate, pc_worth=pc_worth,
+                                             protected_species=protected_species)
+        if decision is not None:
+            decision(advice)
+        return advice['accepted']
+    return pc_worth
 
 
 def choose_battle(snapshot, me, enemy, active, used_status=(), can_switch=True, catch_attempts=0, required_move=None, collect_missing=False, capture_species=None, repeat_species=None, training_index=None,
-                  kind=STORY, flee_tries=0, keeps=None, reserve=None):
+                  kind=STORY, flee_tries=0, keeps=None, reserve=None, strategy_mode='original',
+                  protected_species=(), capture_decision=None):
     """The next battle decision. ``kind`` is the goal kind the battle stance follows (planning/stance.py),
     ``flee_tries`` counts the failed runs in this battle and ``keeps`` is as in useful_capture.
     ``reserve`` says whether a catch with its own rule may take the upgrade slot
@@ -482,7 +499,9 @@ def choose_battle(snapshot, me, enemy, active, used_status=(), can_switch=True, 
     # Only a wild battle ends in a catch, so a trainer's Pokémon asks neither the catch rules nor the
     # reserve, whose refusal of a missing entry asks the owner for room (boxes_full).
     wild = snapshot.in_battle == 1 and snapshot.battle_type == 0
-    useful = wild and useful_capture(snapshot, enemy.species, enemy.level, required_move, keeps)
+    useful = wild and useful_capture(snapshot, enemy.species, enemy.level, required_move, keeps,
+                                     strategy_mode=strategy_mode, candidate=enemy,
+                                     protected_species=protected_species, decision=capture_decision)
     safe = me.hp > incoming * 1.5 and not me.status
     balls = [(i, item) for item in BALLS for i, (bag_item, qty) in enumerate(snapshot.items) if bag_item == item and qty > 0]
     legendary = known.get('dex') in (144,145,146,150)

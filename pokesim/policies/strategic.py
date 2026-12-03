@@ -199,7 +199,12 @@ class StrategicPolicy(Policy):
         collection = getattr(self, 'collection', None)
         return getattr(collection, 'shadow', None)
 
-    def __init__(self, seed=None, starter=None):
+    def __init__(self, seed=None, starter=None, strategy_mode=None):
+        settings = getattr(config, 'STRATEGY', None) or {}
+        self.strategy_mode = strategy_mode or settings.get('mode', 'original')
+        if self.strategy_mode not in ('original', 'strategic_trainer'):
+            self.strategy_mode = 'original'
+        self.capture_decision = None
         self.seed = seed
         self.rng = random.Random(seed)
         self.naming = NamingController(seed)
@@ -232,6 +237,8 @@ class StrategicPolicy(Policy):
         self.starter = random.Random(seed).choice(STARTERS) if self.starter_setting == 'random' else self.starter_setting
         if YELLOW:
             self.starter = GAME_STARTERS[0]
+        self.starter_species = next((species for species, data in SPECIES.items()
+                                     if data.get('name', '').lower() == self.starter), None)
         self.starter_confirmed = False
         self.history = []
         self.failures = {}
@@ -414,7 +421,7 @@ class StrategicPolicy(Policy):
 
     def details(self):
         pin = self.collection.pin
-        return {"collection": self.collection.details(), "objective": self.goal.to_dict(), "goal": self.goal_record(),
+        details = {"collection": self.collection.details(), "objective": self.goal.to_dict(), "goal": self.goal_record(),
                 "action": self.mode, "reason": self.reason,
                 "pin": pin.to_dict() if pin else None,
                 "milestones": self.completed.copy(), "recoveries": self.recoveries,
@@ -429,6 +436,12 @@ class StrategicPolicy(Policy):
                 "expectation": self.watch.expected['label'] if self.watch.expected else None,
                 "map": self.map_view,
                 "route": [list(target) for _, _, target in list(self.nav.path)[:24]]}
+        if self.strategy_mode == 'strategic_trainer':
+            details.update(strategy_mode=self.strategy_mode, capture_decision=self.capture_decision)
+        return details
+
+    def _capture_decision(self, advice):
+        self.capture_decision = advice
 
     def state_dict(self):
         return {"version": 1, "collection": self.collection.state_dict(), "navigation": self.nav.state_dict(), "rng": self.rng.getstate(),
@@ -789,8 +802,21 @@ class StrategicPolicy(Policy):
             missing = SPECIES.get(s.enemy_species, {}).get('dex') not in s.owned
             targeted = self.collection.repeat_target(s.enemy_species, s.map, s, enemy_dvs(mem),
                                                      self.catch_rating(s), self.goal_watch) == s.enemy_species
+            active_strategy = self.strategy_mode if self.collection.version == 'red' else 'original'
+            safari_enemy = read_battler(mem, W_ENEMY_MON)
+            if targeted and active_strategy == 'strategic_trainer':
+                self.capture_decision = {'accepted': True, 'species': s.enemy_species,
+                                         'existing_copies': None, 'strategic_benefit': None,
+                                         'pc_worth': True, 'exception': 'repeat_target',
+                                         'reason': 'Accept explicit collection target'}
             if not s.can_catch or not ((s.enemy_shiny or missing) and self._reserve(s, s.enemy_species, mem)() or targeted
-                                       or useful_capture(s, s.enemy_species, s.enemy_level, keeps=self._keeps(s, s.enemy_species, mem))):
+                                       or useful_capture(s, s.enemy_species, s.enemy_level,
+                                                         keeps=self._keeps(s, s.enemy_species, mem),
+                                                         strategy_mode=active_strategy,
+                                                         candidate=safari_enemy,
+                                                         protected_species=((self.starter_species,)
+                                                                            if self.starter_species is not None else ()),
+                                                         decision=self._capture_decision)):
                 self.reason = ('Leave the encounter because the party and active box are full' if not s.can_catch
                                else 'Leave the encounter because the last free slot is kept for a better copy'
                                if s.enemy_shiny or missing else 'Leave an unnecessary duplicate already covered by the collection')
@@ -823,6 +849,8 @@ class StrategicPolicy(Policy):
                 self.flee_tries += 1
                 self.flees['failures'] += 1
             if self.intent is None:
+                self.capture_decision = None
+                active_strategy = self.strategy_mode if self.collection.version == 'red' else 'original'
                 self.intent = choose_battle(s, me, enemy, active, self.used_status,
                                             self.turns - self.last_switch_turn >= 3, self.catch_attempts,
                                             {'catch_cut': 15, 'catch_surf': 57, 'catch_strength': 70}.get(self.goal.key), collect_missing=True,
@@ -834,7 +862,11 @@ class StrategicPolicy(Policy):
                                             if self.collection.project and self.collection.project['method'] == 'train' else None,
                                             kind=getattr(self.goal, 'kind', STORY), flee_tries=self.flee_tries,
                                             keeps=self._keeps(s, enemy.species, mem),
-                                            reserve=self._reserve(s, enemy.species, mem))
+                                            reserve=self._reserve(s, enemy.species, mem),
+                                            strategy_mode=active_strategy,
+                                            protected_species=((self.starter_species,)
+                                                               if self.starter_species is not None else ()),
+                                            capture_decision=self._capture_decision)
                 self.intent_since = s.frame
                 if self.intent.defer:
                     # Nobody here can weaken a catch under 1 in 10 a throw, so its species waits for a
