@@ -61,14 +61,10 @@ temporary directory used by the test harness.
 
 ## Replay status
 
-The discovered private directories were checked without writing to them. `baseline` contains the
-historical SQLite and JSON evidence. `baseline-champion` contains the prior 18,000-frame replay JSON.
-`baseline-4-badges` was not present. No Red ROM was present in the discovered directory listings.
-
-The existing replay CLI does not accept per-adventure strategy settings, so an identical Original versus
-Strategic Trainer replay could not be run through the supported replay path in this phase. The Phase 4B
-18,012-frame Original equivalence result remains the applicable baseline evidence. No duplicate-capture
-improvement is claimed from replay data because no Phase 5 duplicate encounter was executed.
+The paired replay work is recorded in [PHASE_5B_RESULTS.md](./PHASE_5B_RESULTS.md) and
+[COMPARATIVE_REPLAY_RESULTS.md](./COMPARATIVE_REPLAY_RESULTS.md). Phase 5 itself was advisory and did
+not run a mode comparison. Phase 5B used the previously validated private Red ROM and checkpoint without
+modifying either input.
 
 ## Upstream review
 

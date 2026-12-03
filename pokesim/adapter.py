@@ -77,7 +77,7 @@ class Gen1Adapter:
         from .planning.cost import wild_odds
         from .policies.strategic import StrategicPolicy
         from .tm_shop import cartridge_data
-        policy = StrategicPolicy(seed)
+        policy = StrategicPolicy(seed, strategy_mode=getattr(run, 'strategy_mode', 'original'))
         policy.collection.version = self.version
         policy.collection.wild = wild_odds(self.rom, self.version)
         # As the application's emulator attaches them. Without them the policy teaches no TM and the

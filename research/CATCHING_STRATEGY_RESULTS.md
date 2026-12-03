@@ -71,7 +71,8 @@ parity.
 
 ## Replay evidence
 
-No Phase 5 replay was run because the discovered private directories did not contain a Red ROM and the
-supported replay CLI cannot select the per-adventure Strategic Trainer setting. The existing 18,012-frame
-Original equivalence result remains unchanged. No claim is made about duplicate encounters skipped,
-balls consumed, progression, recoveries, or blackouts in Strategic Trainer mode.
+Paired replay evidence is recorded in [PHASE_5B_RESULTS.md](./PHASE_5B_RESULTS.md) and
+[COMPARATIVE_REPLAY_RESULTS.md](./COMPARATIVE_REPLAY_RESULTS.md). The earliest private checkpoint
+contained duplicate encounters. Strategic Trainer rejected ten duplicate opportunities and consumed zero
+balls, while Original consumed one ball and acquired no Pokémon. No accepted duplicate or new acquisition
+occurred, so no team-strength improvement is claimed.

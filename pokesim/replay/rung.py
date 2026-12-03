@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import statistics
 import sys
+import time
 
 from pokecore.gen1 import H_RANDOM_ADD, H_RANDOM_SUB
 
@@ -114,13 +115,13 @@ def _partners(run):
     return run
 
 
-def _open(rom, state, data_root, seed, fair_wild_dvs=None):
+def _open(rom, state, data_root, seed, fair_wild_dvs=None, strategy_mode='original'):
     from pokesim.runtime.headless import HeadlessRun
     if rom.suffix == '.gbc' and fair_wild_dvs:
         raise ValueError('Fair wild DVs is only for Red, Blue and Yellow')
     # A Gen I rung plays with the rung's seed, and a Gen II rung with the random state its save holds.
     run = _partners(HeadlessRun(rom, state, seed=seed, reseed=rom.suffix != '.gbc', fair_wild_dvs=fair_wild_dvs,
-                                data_root=Path(data_root) if data_root else None))
+                                data_root=Path(data_root) if data_root else None, strategy_mode=strategy_mode))
     return run, run.read, run.game
 
 
@@ -350,9 +351,11 @@ def randomize(code, rom):
 def run_one(args, watch=None):
     """Play one checkpoint and write its run file. ``watch``, called with the run and each snapshot, ends
     the run early when it returns true, as the ladder gate does on a stall."""
+    started = time.perf_counter()
     randomizer = randomize(args.randomizer, args.rom)
     from pokesim.planning.monitor import Monitor
-    run, read, game = _open(Path(args.rom), Path(args.state), args.data_root, args.seed, args.fair_wild_dvs)
+    run, read, game = _open(Path(args.rom), Path(args.state), args.data_root, args.seed, args.fair_wild_dvs,
+                             getattr(args, 'strategy_mode', 'original'))
     idle(run, args.lead_in)
     seeds = GoalSeeds(Path(args.state).name, args.seed) if args.reseed_goals else None
     monitor = Monitor()
@@ -363,6 +366,18 @@ def run_one(args, watch=None):
     errors = 0
     recoveries = getattr(run.policy, 'recoveries', 0)
     snapshot = read()
+    from pokesim.policies.battle import BALLS
+    from pokesim.strategy_data import SPECIES
+
+    def ball_count(state):
+        return sum(quantity for item, quantity in state.items if item in BALLS)
+
+    encounters, captures, capture_decisions = [], [], []
+    encounter_active = None
+    last_capture_decision = None
+    starting_owned = len(snapshot.owned)
+    previous_ball_count = ball_count(snapshot)
+    balls_consumed = 0
     cards = _cards(run)
     party = [_levels(snapshot)]
     span = None  # [row, frames, progressed]
@@ -392,6 +407,16 @@ def run_one(args, watch=None):
     counted = Counter(getattr(run.policy, 'flees', None) or {})
     while run.frame - start < args.frames:
         before = run.frame
+        if snapshot.in_battle == 1 and snapshot.battle_type == 0:
+            encounter = (snapshot.map, snapshot.enemy_species, snapshot.enemy_level)
+            if encounter != encounter_active:
+                encounter_active = encounter
+                data = SPECIES.get(snapshot.enemy_species, {})
+                encounters.append({'frame': run.frame, 'map': snapshot.map,
+                                   'species': snapshot.enemy_species, 'level': snapshot.enemy_level,
+                                   'dex': data.get('dex'), 'duplicate': data.get('dex') in snapshot.owned})
+        else:
+            encounter_active = None
         try:
             run.step(snapshot)
         except Exception as error:  # Count it and go on, as the managed loop does.
@@ -404,6 +429,18 @@ def run_one(args, watch=None):
             current = read()
         except Exception:  # A snapshot read can fail mid transition. The next one counts.
             current = None
+        if current is not None:
+            balls_now = ball_count(current)
+            balls_consumed += max(previous_ball_count - balls_now, 0)
+            previous_ball_count = balls_now
+            gained = sorted(set(current.owned) - set(snapshot.owned))
+            if gained:
+                captures.extend({'frame': run.frame, 'dex': dex} for dex in gained)
+            if getattr(run.policy, 'strategy_mode', 'original') == 'strategic_trainer':
+                decision = run.policy.details().get('capture_decision')
+                if decision is not None and decision != last_capture_decision:
+                    capture_decisions.append({'frame': run.frame, **decision})
+                    last_capture_decision = decision
         cards_now = _cards(run)
         goal = run.policy.goal
         if held is None and goal is not None and (run.generation == 2 or getattr(run.policy, 'completed', None)):
@@ -464,6 +501,11 @@ def run_one(args, watch=None):
         'flees': {line: dict(counts) for line, counts in flees.items()}, 'randomizer': randomizer,
         'fair_wild_dvs': bool(args.fair_wild_dvs),
         'story': [key for key in story if key not in (story if held is None else held)],
+        'strategy_mode': getattr(args, 'strategy_mode', 'original'),
+        'encounters': encounters, 'captures': captures,
+        'capture_decisions': capture_decisions, 'balls_consumed': balls_consumed,
+        'starting_owned': starting_owned, 'ending_owned': len(snapshot.owned),
+        'elapsed_seconds': round(time.perf_counter() - started, 3),
     }
     if shadow is not None:
         result['shadow'] = {**shadow.summary(), 'frames_by_pick': dict(would)}

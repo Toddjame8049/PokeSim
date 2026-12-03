@@ -31,7 +31,7 @@ class HeadlessRun(runtime_trace.HeadlessPins):
     tracer = None
 
     def __init__(self, rom, checkpoint=None, seed=7, rng=None, trace=None, pins=None, reseed=False,
-                 fair_wild_dvs=None, data_root=None):
+                 fair_wild_dvs=None, data_root=None, strategy_mode='original'):
         """``trace`` is a folder to record the run in, one segment from the start, as an adventure's
         trace folder keeps them. None records nothing. ``pins`` is a trace segment's ``pin_script``, the
         pins a replay of it sets. ``reseed`` gives a loaded checkpoint's policy ``seed`` in place of the
@@ -42,6 +42,7 @@ class HeadlessRun(runtime_trace.HeadlessPins):
         self.generation, self.rom_sha1 = self.adapter.generation, self.adapter.sha1
         # A scenario passes its own generator so that a failure replays the same way.
         self.rng, self.seed = rng, seed
+        self.strategy_mode = strategy_mode
         self.frame = 0
         self.adapter.boot(self, rom, trace=trace, fair_wild_dvs=fair_wild_dvs)
         self.policy = self.adapter.new_policy(self, seed)

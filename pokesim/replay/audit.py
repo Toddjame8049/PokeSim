@@ -2,6 +2,7 @@
 
     python -m pokesim.replay audit run ROM STATE FRAMES OUT_JSON [--data-root DIR] [--seed N] [--reseed-goals]
                         [--lead-in N] [--randomizer CODE] [--fair-wild-dvs [KEY]]
+                        [--strategy-mode original|strategic_trainer]
     python -m pokesim.replay audit report BEFORE_DIR AFTER_DIR
 
 ``run`` plays one checkpoint headless with the checkout's own policy, from the working directory, and
@@ -208,6 +209,8 @@ def main(argv=None, prog=None):
     one.add_argument('--randomizer', default='', help='share code of a randomized run, such as PSR1-RED-WS-12345')
     one.add_argument('--fair-wild-dvs', nargs='?', const=True, type=bytes.fromhex, metavar='KEY',
                      help='play Fair wild DVs, keyed by the seed or by an adventure\'s hex key')
+    one.add_argument('--strategy-mode', choices=('original', 'strategic_trainer'), default='original',
+                     help='policy strategy mode, defaulting to the unchanged Original behavior')
     both = commands.add_parser('report')
     both.add_argument('before')
     both.add_argument('after')
