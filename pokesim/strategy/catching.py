@@ -61,9 +61,11 @@ def duplicate_capture_decision(snapshot, candidate, *, pc_worth, protected_speci
     with_candidate = evaluate_team(party=party, storage=[*storage, candidate_row], game_version='red')
     candidate_eval = with_candidate.pc_alternatives[-1]
     benefit = with_candidate.replacement_benefit[-1][1]
-    existing_power = max((row.battle_effectiveness for row in baseline.members
-                          if row.species == species), default=0)
-    quality_upgrade = candidate_eval.battle_effectiveness - existing_power
+    copy_powers = [row.battle_effectiveness for row in (*baseline.members, *baseline.pc_alternatives)
+                   if row.species == species]
+    quality_upgrade = 0
+    if copy_powers and all(power > 0 for power in copy_powers):
+        quality_upgrade = candidate_eval.battle_effectiveness - max(copy_powers)
     new_roles = set(candidate_eval.roles) - set(baseline.role_coverage)
     new_offense = set(candidate_eval.offensive_coverage) - set(baseline.offensive_coverage)
     strategic_benefit = round(max(benefit, 0) + len(new_roles) + len(new_offense) + max(quality_upgrade, 0) / 100, 4)
