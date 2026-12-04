@@ -147,6 +147,26 @@ class PokemonEvaluation:
     protected: bool
     source: str
     reasons: tuple[str, ...] = ()
+    identity: Any = None
+    storage_slot: tuple[Any, Any] | None = None
+
+
+@dataclass(frozen=True)
+class PartyReplacementRecommendation:
+    """One concrete, read-only party replacement decision."""
+
+    accepted: bool
+    incoming: PokemonEvaluation | None
+    outgoing: PokemonEvaluation | None
+    incoming_identity: Any = None
+    outgoing_identity: Any = None
+    incoming_storage_slot: tuple[Any, Any] | None = None
+    expected_team_benefit: float = 0.0
+    roles_gained: tuple[str, ...] = ()
+    roles_lost: tuple[str, ...] = ()
+    protection_checks: tuple[str, ...] = ()
+    estimated_cost: float = 0.0
+    reason: str = ''
 
 
 @dataclass(frozen=True)
@@ -309,7 +329,12 @@ def _evaluate(mon, index, source, opponent_level, required_roles, knowledge_prio
         training_investment=training, training_cost=round(cost, 4),
         training_cost_basis=str(_value(mon, 'training_cost_basis', 'estimated_levels_and_readiness')),
         capable_fighter=capable, protected=protected, source=source,
-        reasons=tuple(reasons))
+        reasons=tuple(reasons),
+        identity=_value(mon, 'identity', _value(mon, 'uid', _value(mon, 'id'))),
+        storage_slot=(
+            (_value(mon, 'box'), _value(mon, 'position'))
+            if source == 'storage' and _value(mon, 'box') is not None
+            and _value(mon, 'position') is not None else None))
 
 
 def evaluate_team(*, party: Iterable[Any], storage: Iterable[Any] = (), mode: str = STRATEGIC_TRAINER_MODE,
@@ -382,3 +407,89 @@ def evaluate_team(*, party: Iterable[Any], storage: Iterable[Any] = (), mode: st
         tuple((candidate.species, candidate_benefits[i]) for i, candidate in enumerate(alternatives)),
         tuple(recommendations[:MAX_RECOMMENDATIONS]),
         f'{capable} capable fighter(s), {len(coverage)} role(s), {len(missing)} missing role(s).')
+
+
+def evaluate_party_replacement(*, party: Iterable[Any], storage: Iterable[Any] = (),
+                               opponent_level: int = 0, required_roles: Iterable[str] = (),
+                               owner_preferences: Iterable[Any] | Mapping[Any, Any] = (),
+                               game_version: str | None = 'red',
+                               mode: str = STRATEGIC_TRAINER_MODE,
+                               minimum_benefit: float = 0.5) -> PartyReplacementRecommendation:
+    """Choose the best concrete PC-to-party swap, without executing it.
+
+    The comparison scores the complete resulting team for every incoming storage
+    slot and every unprotected party slot.  A missing effectiveness estimate is
+    neutral rather than positive evidence, and protected storage is not treated as
+    withdrawable merely because it is a good candidate.
+    """
+    if mode == ORIGINAL_MODE:
+        return PartyReplacementRecommendation(False, None, None,
+                                              reason='Original mode does not apply strategic replacement evaluation.')
+    if mode != STRATEGIC_TRAINER_MODE:
+        raise ValueError(f'Unknown strategy mode: {mode}')
+    if game_version not in (None, 'red'):
+        return PartyReplacementRecommendation(False, None, None,
+                                              reason='Strategic Trainer replacement evaluation is available only for Pokemon Red.')
+    party_rows, storage_rows = tuple(party), tuple(storage)
+    baseline = evaluate_team(party=party_rows, storage=storage_rows, opponent_level=opponent_level,
+                             required_roles=required_roles, game_version=game_version)
+    preference_keys = set(owner_preferences.keys()) if isinstance(owner_preferences, Mapping) else set(owner_preferences)
+    required = frozenset(required_roles)
+
+    def team_score(members):
+        roles = set().union(*(set(member.roles) for member in members)) if members else set()
+        offense = set().union(*(set(member.offensive_coverage) for member in members)) if members else set()
+        capable = sum(member.capable_fighter for member in members)
+        readiness = sum(member.matchup_readiness or 0 for member in members)
+        effectiveness_score = sum(member.battle_effectiveness for member in members)
+        return effectiveness_score + 10 * len(roles) + 8 * len(offense) + 15 * capable + readiness / 20
+
+    baseline_score = team_score(baseline.members)
+    best = None
+    for candidate_index, candidate_raw in enumerate(storage_rows):
+        candidate = baseline.pc_alternatives[candidate_index]
+        pc_status = _value(candidate_raw, 'pc_status')
+        candidate_protected = candidate.protected or (pc_status is not None and pc_status != 'spare')
+        candidate_identity = candidate.identity if candidate.identity is not None else candidate_index
+        slot = candidate.storage_slot or (candidate_index, None)
+        if candidate_protected:
+            continue
+        for outgoing_index, outgoing in enumerate(baseline.members):
+            protection = []
+            if outgoing.protected:
+                protection.append('outgoing Pokemon is protected')
+            if outgoing.species in preference_keys:
+                protection.append('owner preference protects outgoing Pokemon')
+            remaining = [member for index, member in enumerate(baseline.members) if index != outgoing_index]
+            remaining_roles = set().union(*(set(member.roles) for member in remaining)) if remaining else set()
+            lost_required = (set(outgoing.roles) & required) - set(candidate.roles) - remaining_roles
+            if lost_required:
+                protection.append('required role would be lost: ' + ', '.join(sorted(lost_required)))
+            hm_roles = {role for role in outgoing.roles if role.startswith('hm:')}
+            lost_hm = hm_roles - set(candidate.roles) - remaining_roles
+            if lost_hm:
+                protection.append('required HM coverage would be lost: ' + ', '.join(sorted(lost_hm)))
+            if protection:
+                continue
+            resulting = tuple(remaining + [candidate])
+            benefit = round(team_score(resulting) - baseline_score, 4)
+            roles_gained = tuple(sorted(set(candidate.roles) - set().union(*(set(row.roles) for row in remaining))))
+            roles_lost = tuple(sorted(set(outgoing.roles) - set().union(*(set(row.roles) for row in remaining + [candidate]))))
+            cost = round(candidate.training_cost + max(0.0, -_number(_value(candidate_raw, 'pc_score'), 0.0)), 4)
+            key = (benefit, -cost, -candidate_index, -outgoing_index)
+            if best is None or key > best[0]:
+                best = (key, candidate, outgoing, candidate_identity, slot, benefit,
+                        roles_gained, roles_lost, cost)
+    if best is None:
+        return PartyReplacementRecommendation(False, None, None,
+                                              reason='Retain current party because no eligible protected-safe replacement exists.')
+    _, candidate, outgoing, incoming_identity, slot, benefit, gained, lost, cost = best
+    if benefit < minimum_benefit:
+        return PartyReplacementRecommendation(False, candidate, outgoing, incoming_identity,
+                                              outgoing.identity, slot, benefit, gained, lost,
+                                              ('meaningful net improvement threshold not met',), cost,
+                                              'Retain current party because the best eligible replacement does not provide meaningful net improvement.')
+    return PartyReplacementRecommendation(True, candidate, outgoing, incoming_identity,
+                                          outgoing.identity, slot, benefit, gained, lost,
+                                          ('incoming storage is eligible', 'outgoing protections passed'), cost,
+                                          'Accept replacement because the resulting complete team improves materially.')

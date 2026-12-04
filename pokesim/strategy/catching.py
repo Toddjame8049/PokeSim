@@ -10,6 +10,19 @@ def _record(mon):
     return dict(mon) if isinstance(mon, dict) else asdict(mon)
 
 
+def duplicate_quality_upgrade(candidate_effectiveness, existing_effectiveness):
+    """Compare a candidate with every known copy, returning no positive signal
+    when either side has unknown effectiveness."""
+    if not isinstance(candidate_effectiveness, (int, float)) or candidate_effectiveness <= 0:
+        return None
+    values = tuple(existing_effectiveness)
+    known = [value for value in values
+             if isinstance(value, (int, float)) and value > 0]
+    if len(known) != len(values) or not known:
+        return None
+    return candidate_effectiveness - max(known)
+
+
 def duplicate_capture_decision(snapshot, candidate, *, pc_worth, protected_species=()):
     """Return a bounded decision for an owned, non-exception encounter.
 
@@ -63,12 +76,11 @@ def duplicate_capture_decision(snapshot, candidate, *, pc_worth, protected_speci
     benefit = with_candidate.replacement_benefit[-1][1]
     copy_powers = [row.battle_effectiveness for row in (*baseline.members, *baseline.pc_alternatives)
                    if row.species == species]
-    quality_upgrade = 0
-    if copy_powers and all(power > 0 for power in copy_powers):
-        quality_upgrade = candidate_eval.battle_effectiveness - max(copy_powers)
+    quality_upgrade = duplicate_quality_upgrade(candidate_eval.battle_effectiveness, copy_powers)
+    quality_signal = quality_upgrade if quality_upgrade is not None else 0
     new_roles = set(candidate_eval.roles) - set(baseline.role_coverage)
     new_offense = set(candidate_eval.offensive_coverage) - set(baseline.offensive_coverage)
-    strategic_benefit = round(max(benefit, 0) + len(new_roles) + len(new_offense) + max(quality_upgrade, 0) / 100, 4)
+    strategic_benefit = round(max(benefit, 0) + len(new_roles) + len(new_offense) + max(quality_signal, 0) / 100, 4)
     accepted = bool(pc_worth) and strategic_benefit > 0
     if accepted:
         reason = 'Accept duplicate because PC worth and marginal team benefit are positive'

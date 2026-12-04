@@ -10,9 +10,11 @@ from .mode import (
 )
 from .team_evaluation import (
     AdvisoryRecommendation,
+    PartyReplacementRecommendation,
     PokemonEvaluation,
     TeamEvaluation,
     evaluate_team,
+    evaluate_party_replacement,
     evaluate_snapshot,
 )
 
@@ -24,8 +26,10 @@ __all__ = [
     'explain_strategy_mode',
     'normalize_strategy_settings',
     'AdvisoryRecommendation',
+    'PartyReplacementRecommendation',
     'PokemonEvaluation',
     'TeamEvaluation',
     'evaluate_team',
+    'evaluate_party_replacement',
     'evaluate_snapshot',
 ]
