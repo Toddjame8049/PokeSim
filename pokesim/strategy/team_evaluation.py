@@ -95,12 +95,15 @@ def _derived_roles(mon):
     roles = set(_roles(mon))
     for typ in _value(mon, 'types', ()) or ():
         roles.add(f'type:{TYPES.get(typ, f"TYPE_{typ}").lower()}')
-    for mid, remaining in zip(_sequence(_value(mon, 'moves')), _sequence(_value(mon, 'pp'))):
-        if not remaining or mid not in MOVES:
+    moves = _sequence(_value(mon, 'moves'))
+    pp = _sequence(_value(mon, 'pp'))
+    for index, mid in enumerate(moves):
+        remaining = pp[index] if index < len(pp) else 1
+        if mid not in MOVES:
             continue
         if mid in HM_MOVES:
             roles.add(f'hm:{MOVES[mid]["name"].lower()}')
-        if MOVES[mid].get('power'):
+        if remaining and MOVES[mid].get('power'):
             roles.add('fighter')
     if _evolution_opportunities(mon):
         roles.add('evolution')

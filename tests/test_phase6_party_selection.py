@@ -1,6 +1,7 @@
 from pokesim.strategy import evaluate_party_replacement
 from pokesim.strategy.catching import duplicate_quality_upgrade
 from pokesim.policies.storage import StorageController
+from pokesim.policies.strategic import StrategicPolicy
 from types import SimpleNamespace
 
 
@@ -83,6 +84,7 @@ def storage_snapshot(entries, party_count=5):
     return SimpleNamespace(
         party=tuple(object() for _ in range(party_count)),
         active_box=entries[0]['box'] if entries else 0,
+        box_full=False,
         boxed_pokemon=tuple((row['species'], row.get('level', 1)) for row in entries),
         storage_entries=lambda: entries,
     )
@@ -103,12 +105,47 @@ def test_storage_controller_rejects_changed_storage_slot():
     assert controller.target(snapshot, 'party_upgrade', None, {}) is None
 
 
+def test_storage_controller_reuses_change_box_for_cross_box_candidate():
+    controller = StorageController(species='Eevee', storage_slot=(2, 4))
+    snapshot = storage_snapshot([{'box': 2, 'position': 4, 'species': 'Eevee', 'level': 30}])
+    snapshot.active_box = 0
+    assert controller.box_target(snapshot, 'party_upgrade', None, {}) == 2
+
+
+def test_storage_controller_rejects_changed_identity_in_same_slot():
+    controller = StorageController(species='Eevee', storage_slot=(0, 0),
+                                   incoming_identity=('Eevee', 30, '', None, ()))
+    snapshot = storage_snapshot([{'box': 0, 'position': 0, 'species': 'Eevee', 'level': 20}])
+    assert controller.target(snapshot, 'party_upgrade', None, {}) is None
+
+
 def test_storage_controller_revalidates_before_withdrawal():
     controller = StorageController(species='Eevee', storage_slot=(0, 0),
                                    replacement_validator=lambda snapshot: False)
     snapshot = storage_snapshot([{'box': 0, 'position': 0, 'species': 'Eevee', 'level': 30}])
     decision = controller.step(snapshot, SimpleNamespace(cursor=(0, 0)), 'pc', 'party_upgrade', None, {})
     assert 'stale' in decision.reason
+
+
+def test_storage_controller_deposits_the_selected_party_index():
+    controller = StorageController(operation='deposit', outgoing_index=2)
+    snapshot = storage_snapshot([
+        {'box': 0, 'position': 0, 'species': 'Eevee', 'level': 30},
+    ], party_count=6)
+    assert controller.target(snapshot, 'party_upgrade', None, {}) == 2
+
+
+def test_original_mode_has_no_strategic_withdrawal_validator():
+    controller = StorageController(species='Eevee', storage_slot=(0, 0), outgoing_index=0)
+    snapshot = storage_snapshot([{'box': 0, 'position': 0, 'species': 'Eevee', 'level': 30}])
+    decision = controller.step(snapshot, SimpleNamespace(cursor=(0, 0)), 'pc', 'party_upgrade', None, {})
+    assert decision.request == ('withdraw', 0)
+
+
+def test_reset_preserves_strategy_mode():
+    policy = StrategicPolicy(seed=1, strategy_mode='strategic_trainer')
+    policy.reset()
+    assert policy.strategy_mode == 'strategic_trainer'
 
 
 def test_protected_outgoing_replacement_is_rejected_by_evaluator():
@@ -118,3 +155,14 @@ def test_protected_outgoing_replacement_is_rejected_by_evaluator():
     )
     assert not result.accepted
     assert 'protected-safe' in result.reason
+
+
+def test_hm_protection_does_not_require_remaining_pp():
+    result = evaluate_party_replacement(
+        party=[mon('hm', 20, moves=(57,), pp=(0,)),
+               mon('weak', 20, moves=(1,), pp=(20,))],
+        storage=[mon('reserve', 250, roles=('fighter',), box=0, position=0)],
+        required_roles=('hm:surf',),
+    )
+    assert result.accepted
+    assert result.outgoing.species == 'weak'

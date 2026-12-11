@@ -31,7 +31,7 @@ from ..planning.errand import Trip
 from .shopping import ShoppingController
 from .storage import FIELD_MOVE_GOALS
 from .storage import StorageController
-from .collection import CENTERS, EXPECTED_FRAMES, Collection, LEAGUE, SUPPORT_TRIPS, improves, legendary_project, reserve_allows, snorlax_project
+from .collection import CENTERS, EXPECTED_FRAMES, Collection, EVOS, LEAGUE, SUPPORT_TRIPS, improves, legendary_project, reserve_allows, snorlax_project
 from . import kinds
 from ..planning import values
 from ..planning import boss
@@ -261,10 +261,11 @@ class StrategicPolicy(Policy):
 
     def reset(self):
         moves, compatible, tables = self.tm_moves, self.tm_compatible, self.monitor_tables
+        strategy_mode = self.strategy_mode
         # What the emulator read from the cartridge once: the version, its encounter odds and
         # whether the world map fits it. A new game plays the same cartridge, so it keeps them.
         version, wild, world = self.collection.version, self.collection.wild, self.nav.use_world
-        self.__init__(self.seed, self.starter_setting)
+        self.__init__(self.seed, self.starter_setting, strategy_mode=strategy_mode)
         self.tm_moves, self.tm_compatible = moves, compatible
         self.collection.version, self.collection.wild, self.nav.use_world = version, wild, world
         # The new game keeps the store's tables, empty, as the restart emptied the store's copy.
@@ -316,7 +317,8 @@ class StrategicPolicy(Policy):
         self.boss_gate = boss.Gate()
         # The PC menu ranks releases with the same call as the planner, so the two never disagree.
         self.pc = StorageController(ranker=self._release_target)
-        self.pc.replacement_validator = self._replacement_revalidate
+        self.pc.replacement_validator = (self._replacement_revalidate
+                                         if self.strategy_mode == STRATEGIC_TRAINER_MODE and not YELLOW else None)
         self.visit_team = VisitTeam()
         # The spare the run lets go next as (box, position). Trading never offers it.
         self.release_spare = None
@@ -651,6 +653,8 @@ class StrategicPolicy(Policy):
                     self.pc.storage_slot = None
                     self.pc.outgoing_index = None
                     self.pc.outgoing_species = None
+                    self.pc.incoming_identity = None
+                    self.pc.outgoing_identity = None
                 elif not present or self.pc.destination is None:
                     self.swap_decisions.append({'status': 'failed', 'incoming': self.pc.species,
                                                 'storage_slot': slot, 'reason': 'Recommended storage slot is no longer valid'})
@@ -659,6 +663,8 @@ class StrategicPolicy(Policy):
                     self.pc.storage_slot = None
                     self.pc.outgoing_index = None
                     self.pc.outgoing_species = None
+                    self.pc.incoming_identity = None
+                    self.pc.outgoing_identity = None
                 else:
                     # The swap is under way, and the reserve it withdraws is the one the goal behind it needs.
                     choice.offer(Goal('party_upgrade', 'Bring a stronger reserve onto the team',
@@ -1049,8 +1055,8 @@ class StrategicPolicy(Policy):
                 and 'Pokecenter' in WORLD.get(s.map, {}).get('name', '') and WORLD[s.map]['width'] == 14):
             if self.strategy_mode == STRATEGIC_TRAINER_MODE and not YELLOW:
                 recommendation = evaluate_party_replacement(
-                    party=[asdict(mon) for mon in s.party],
-                    storage=s.storage_entries(),
+                    party=self._replacement_party_rows(s),
+                    storage=self._replacement_storage_rows(s),
                     opponent_level=0,
                     required_roles=('fighter',),
                     owner_preferences=self._preferences(),
@@ -1685,10 +1691,14 @@ class StrategicPolicy(Policy):
         self.pc.storage_slot = storage_slot
         self.pc.outgoing_index = outgoing_index
         self.pc.outgoing_species = None
+        self.pc.incoming_identity = None
+        self.pc.outgoing_identity = None
         if species is None or self.strategy_mode != STRATEGIC_TRAINER_MODE:
             return
         recommendation = self.swap_recommendation
         self.pc.outgoing_species = recommendation.outgoing.species if recommendation else None
+        self.pc.incoming_identity = recommendation.incoming_identity if recommendation else None
+        self.pc.outgoing_identity = recommendation.outgoing.identity if recommendation else None
         self.swap_decisions.append({
             'status': 'accepted',
             'incoming': recommendation.incoming_identity if recommendation else species,
@@ -1705,7 +1715,7 @@ class StrategicPolicy(Policy):
         """Re-score the exact pending swap immediately before PC withdrawal."""
         if self.strategy_mode != STRATEGIC_TRAINER_MODE or YELLOW or not self.pc.species:
             return False
-        party_rows = [asdict(mon) for mon in snapshot.party]
+        party_rows = self._replacement_party_rows(snapshot)
         if self.pc.outgoing_index is not None and self.pc.outgoing_index >= len(party_rows):
             previous = self.swap_recommendation.outgoing if self.swap_recommendation else None
             if previous is not None:
@@ -1715,9 +1725,29 @@ class StrategicPolicy(Policy):
                                    'matchup_readiness': previous.matchup_readiness,
                                    'hp': (previous.hp_ratio or 0) * 100, 'max_hp': 100,
                                    'moves': (), 'pp': ()})
+        storage_rows = self._replacement_storage_rows(snapshot)
+        slot_entry = next((row for row in storage_rows
+                           if (row.get('box'), row.get('position')) == self.pc.storage_slot), None)
+        if slot_entry is None or slot_entry.get('species') != self.pc.species:
+            self.swap_decisions.append({'status': 'rejected', 'incoming': self.pc.species,
+                                        'storage_slot': self.pc.storage_slot,
+                                        'reason': 'Incoming identity or storage slot changed'})
+            return False
+        if self.pc.outgoing_identity is not None and self.pc.outgoing_index is not None \
+                and self.pc.outgoing_index >= len(snapshot.party) \
+                and not any(row.get('identity') == self.pc.outgoing_identity for row in storage_rows):
+            self.swap_decisions.append({'status': 'rejected', 'incoming': self.pc.species,
+                                        'storage_slot': self.pc.storage_slot,
+                                        'reason': 'Outgoing Pokemon was not deposited at the expected identity'})
+            return False
+        if self.pc.incoming_identity is not None and slot_entry.get('identity') != self.pc.incoming_identity:
+            self.swap_decisions.append({'status': 'rejected', 'incoming': self.pc.species,
+                                        'storage_slot': self.pc.storage_slot,
+                                        'reason': 'Incoming Pokemon identity changed'})
+            return False
         recommendation = evaluate_party_replacement(
             party=party_rows,
-            storage=snapshot.storage_entries(),
+            storage=storage_rows,
             opponent_level=0,
             required_roles=('fighter',),
             owner_preferences=self._preferences(),
@@ -1735,6 +1765,49 @@ class StrategicPolicy(Policy):
                                         'storage_slot': self.pc.storage_slot,
                                         'reason': 'Revalidation selected a different identity or slot'})
         return valid
+
+    def _replacement_party_rows(self, snapshot):
+        """Adapt live party records with the protections used by PC worth."""
+        starter_family = {self.starter_species} if self.starter_species is not None else set()
+        pending = list(starter_family)
+        while pending:
+            species = pending.pop()
+            for evolution in EVOS.get(species, ()):
+                if evolution['species'] not in starter_family:
+                    starter_family.add(evolution['species'])
+                    pending.append(evolution['species'])
+        rows = []
+        for mon in snapshot.party:
+            row = asdict(mon)
+            row['identity'] = individual(mon)
+            row['starter'] = mon.species in starter_family
+            row['protected'] = row['starter']
+            row['hm_protected'] = False
+            rows.append(row)
+        for row in rows:
+            held_hm = set(row.get('moves') or ()) & set(HM_ITEM_MOVES.values())
+            row['hm_protected'] = any(sum(move in (other.get('moves') or ()) for other in rows) == 1
+                                      for move in held_hm)
+        return rows
+
+    def _replacement_storage_rows(self, snapshot):
+        rows = snapshot.storage_entries()
+        try:
+            rated = self.pc_rated(snapshot)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            rated = ()
+        rated_by_slot = {row.entry.slot: row for row in rated}
+        for row in rows:
+            slot = (row.get('box'), row.get('position'))
+            scored = rated_by_slot.get(slot)
+            if scored is not None:
+                row['pc_score'] = scored.score
+                row['pc_status'] = scored.status
+                row['pc_reason'] = scored.reason
+                row['protected'] = scored.status != 'spare'
+            row['identity'] = (row.get('species'), row.get('level'), row.get('nick'),
+                               row.get('max_hp'), tuple(row.get('moves') or ()))
+        return rows
 
     def _commit_release(self, spare):
         self.release_spare = spare

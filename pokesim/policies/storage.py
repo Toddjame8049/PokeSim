@@ -40,6 +40,8 @@ class StorageController:
     storage_slot: tuple[int, int] | None = None
     outgoing_index: int | None = None
     outgoing_species: int | str | None = None
+    outgoing_identity: object = None
+    incoming_identity: object = None
     replacement_validator: object = field(default=None, compare=False, repr=False)
 
     def _release(self, snapshot, project, preferences, collection):
@@ -99,6 +101,8 @@ class StorageController:
         if self.operation == 'deposit':
             if len(snapshot.party) < 6 or snapshot.box_full:
                 return None
+            if goal_key == 'party_upgrade' and self.outgoing_index is not None:
+                return self.outgoing_index if self.outgoing_index < len(snapshot.party) else None
             project = project or {}
             if goal_key == 'party_league':
                 return league_rotation.deposit_target(snapshot, preferences, collection.league_appearances)
@@ -130,7 +134,10 @@ class StorageController:
             entries = snapshot.storage_entries()
             for entry in entries:
                 if (entry.get('box') == box and entry.get('position') == position
-                        and entry.get('species') == self.species):
+                        and entry.get('species') == self.species
+                        and (self.incoming_identity is None or entry.get('identity') == self.incoming_identity
+                             or (entry.get('species'), entry.get('level'), entry.get('nick'),
+                                 entry.get('max_hp'), tuple(entry.get('moves') or ())) == self.incoming_identity)):
                     return position
             return None
         candidates = [(level, i) for i, (species, level) in enumerate(snapshot.boxed_pokemon)
@@ -197,8 +204,7 @@ class StorageController:
                 return self.change_box(screen, self.field_move_box(snapshot, goal_key),
                                        'Open the box holding a partner that can learn the field move')
             self.operation = 'deposit' if len(snapshot.party) >= 6 else 'withdraw'
-            if (goal_key == 'party_upgrade' and self.operation == 'withdraw'
-                    and self.replacement_validator is not None
+            if (goal_key == 'party_upgrade' and self.replacement_validator is not None
                     and not self.replacement_validator(snapshot)):
                 self.operation = None
                 return MenuDecision(tap('b'), 'Reject a stale or protected party replacement')
