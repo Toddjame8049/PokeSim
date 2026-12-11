@@ -36,6 +36,11 @@ class StorageController:
     # The planner's own release ranking (snapshot -> (box, position) or None), so the menu takes the
     # Pokémon it chose with every input: League rewards, owner requests and the Favor setting.
     ranker: object = field(default=None, compare=False, repr=False)
+    # The exact reserve selected by the strategic replacement evaluator.
+    storage_slot: tuple[int, int] | None = None
+    outgoing_index: int | None = None
+    outgoing_species: int | str | None = None
+    replacement_validator: object = field(default=None, compare=False, repr=False)
 
     def _release(self, snapshot, project, preferences, collection):
         if self.ranker is not None:
@@ -118,6 +123,16 @@ class StorageController:
                           if box == snapshot.active_box]
             return max(candidates)[1] if candidates and len(snapshot.party) < 6 else None
         move = FIELD_MOVE_GOALS.get(goal_key)
+        if goal_key == 'party_upgrade' and self.storage_slot is not None:
+            box, position = self.storage_slot
+            if box != snapshot.active_box or len(snapshot.party) >= 6:
+                return None
+            entries = snapshot.storage_entries()
+            for entry in entries:
+                if (entry.get('box') == box and entry.get('position') == position
+                        and entry.get('species') == self.species):
+                    return position
+            return None
         candidates = [(level, i) for i, (species, level) in enumerate(snapshot.boxed_pokemon)
                       if (species == self.species if goal_key == 'party_upgrade'
                           else move in SPECIES.get(species, {}).get('hms', []))]
@@ -140,6 +155,8 @@ class StorageController:
             return snapshot.next_free_box
         if goal_key in FIELD_MOVE_GOALS:
             return self.field_move_box(snapshot, goal_key)
+        if goal_key == 'party_upgrade' and self.storage_slot is not None:
+            return self.storage_slot[0]
         return project.get('box') if goal_key in ('party_collection', 'party_league') and project else None
 
     @staticmethod
@@ -180,6 +197,11 @@ class StorageController:
                 return self.change_box(screen, self.field_move_box(snapshot, goal_key),
                                        'Open the box holding a partner that can learn the field move')
             self.operation = 'deposit' if len(snapshot.party) >= 6 else 'withdraw'
+            if (goal_key == 'party_upgrade' and self.operation == 'withdraw'
+                    and self.replacement_validator is not None
+                    and not self.replacement_validator(snapshot)):
+                self.operation = None
+                return MenuDecision(tap('b'), 'Reject a stale or protected party replacement')
             target = self.target(snapshot, goal_key, project, preferences, collection)
             if target is None:
                 return MenuDecision(tap('b'))

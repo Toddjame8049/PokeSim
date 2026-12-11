@@ -56,6 +56,7 @@ from ..strategy_data import ITEMS, MAPS, MOVES, SPECIES, WORLD, event_set
 from ..pc_list import guarded
 from ..shortcuts import ShortcutRunner, gen1_ui
 from .. import config
+from ..strategy import STRATEGIC_TRAINER_MODE, evaluate_party_replacement
 
 # A trip to buy a TM or Champion shop supplies is expected to take 20000 frames. It is dropped once it
 # spent three times that, counted only while the trip is under way, without the item.
@@ -315,6 +316,7 @@ class StrategicPolicy(Policy):
         self.boss_gate = boss.Gate()
         # The PC menu ranks releases with the same call as the planner, so the two never disagree.
         self.pc = StorageController(ranker=self._release_target)
+        self.pc.replacement_validator = self._replacement_revalidate
         self.visit_team = VisitTeam()
         # The spare the run lets go next as (box, position). Trading never offers it.
         self.release_spare = None
@@ -324,6 +326,8 @@ class StrategicPolicy(Policy):
         self.boxes_full = False
         # The note of the release last started, which the journal quotes once it lands.
         self.released_note = None
+        self.swap_recommendation = None
+        self.swap_decisions = []
         self.pending_trade_key = None
         self.observed_map = None
         self.settle_until = 0
@@ -625,15 +629,42 @@ class StrategicPolicy(Policy):
             choice.offer(self.pickups.goal(self.pickups.active), choice.errand_candidate('collect_pickup', 'pickup'),
                          site='pickup')
         if self.pc.species:
-            if any(p.species == self.pc.species for p in s.party) or self.pc.destination is None:
-                self.pc.species = None
-                self.pc.destination = None
+            if self.strategy_mode != STRATEGIC_TRAINER_MODE:
+                if any(p.species == self.pc.species for p in s.party) or self.pc.destination is None:
+                    self.pc.species = None
+                    self.pc.destination = None
+                else:
+                    choice.offer(Goal('party_upgrade', 'Bring a stronger reserve onto the team',
+                                      'Swap an underused reserve for a useful Pokémon already in storage',
+                                      ((self.pc.destination, 13, 4),), 'up', True),
+                                 choice.errand_candidate('party_upgrade', 'party'), site='swap')
             else:
-                # The swap is under way, and the reserve it withdraws is the one the goal behind it needs.
-                choice.offer(Goal('party_upgrade', 'Bring a stronger reserve onto the team',
-                                  'Swap an underused reserve for a useful Pokémon already in storage',
-                                  ((self.pc.destination, 13, 4),), 'up', True),
-                             choice.errand_candidate('party_upgrade', 'party'), site='swap')
+                slot = self.pc.storage_slot
+                entries = s.storage_entries()
+                present = bool(slot and any(entry.get('box') == slot[0] and entry.get('position') == slot[1]
+                                           and entry.get('species') == self.pc.species for entry in entries))
+                if (not present and any(p.species == self.pc.species for p in s.party)):
+                    self.swap_decisions.append({'status': 'completed', 'incoming': self.pc.species,
+                                                'storage_slot': slot, 'reason': 'Incoming Pokemon is now in the party'})
+                    self.pc.species = None
+                    self.pc.destination = None
+                    self.pc.storage_slot = None
+                    self.pc.outgoing_index = None
+                    self.pc.outgoing_species = None
+                elif not present or self.pc.destination is None:
+                    self.swap_decisions.append({'status': 'failed', 'incoming': self.pc.species,
+                                                'storage_slot': slot, 'reason': 'Recommended storage slot is no longer valid'})
+                    self.pc.species = None
+                    self.pc.destination = None
+                    self.pc.storage_slot = None
+                    self.pc.outgoing_index = None
+                    self.pc.outgoing_species = None
+                else:
+                    # The swap is under way, and the reserve it withdraws is the one the goal behind it needs.
+                    choice.offer(Goal('party_upgrade', 'Bring a stronger reserve onto the team',
+                                      'Swap an underused reserve for a useful Pokémon already in storage',
+                                      ((self.pc.destination, 13, 4),), 'up', True),
+                                 choice.errand_candidate('party_upgrade', 'party'), site='swap')
         self.goal = self.pick = choice.goal
         self.next_goal = self.goal.to_dict()
         league_rooms = {MAPS[n] for n in ('LORELEIS_ROOM', 'BRUNOS_ROOM', 'AGATHAS_ROOM', 'LANCES_ROOM', 'CHAMPIONS_ROOM')}
@@ -1013,21 +1044,36 @@ class StrategicPolicy(Policy):
         # A box change waiting for this PC visit goes first, the early switch (Snapshot.switch_box) as much
         # as a full box. A swap that cut into the early switch let a restock in, the walk to the Mart took
         # the run out of the Center, and outside the switch won again, so the two traded places at the door.
-        if (not s.box_full and s.switch_box is None and not self.heal.latched and not choice.owns_party
+        if (not self.pc.species and not s.box_full and s.switch_box is None and not self.heal.latched and not choice.owns_party
                 and choice.wins(swap)
                 and 'Pokecenter' in WORLD.get(s.map, {}).get('name', '') and WORLD[s.map]['width'] == 14):
-            weakest = reserve_to_deposit(s)
-            if weakest is not None:
-                p = s.party[weakest]
-                upgrades = [(potential(sid, s.party) + level * 10, sid) for sid, level in s.boxed_pokemon
-                            if level >= max(mon.level for mon in s.party) * 0.5
-                            and not any(mon.species == sid for mon in s.party)]
-                if upgrades and max(upgrades)[0] > potential(p.species, [mon for i, mon in enumerate(s.party) if i != weakest]) + p.level * 10 + 80:
-                    # The swap is set only when the step ends with it running (decide pipeline rule A).
+            if self.strategy_mode == STRATEGIC_TRAINER_MODE and not YELLOW:
+                recommendation = evaluate_party_replacement(
+                    party=[asdict(mon) for mon in s.party],
+                    storage=s.storage_entries(),
+                    opponent_level=0,
+                    required_roles=('fighter',),
+                    owner_preferences=self._preferences(),
+                    game_version='red')
+                self.swap_recommendation = recommendation
+                if recommendation.accepted:
                     choice.offer(Goal('party_upgrade', 'Bring a stronger reserve onto the team',
                                       'Swap an underused reserve for a useful Pokémon already in storage',
                                       ((s.map, 13, 4),), 'up', True), swap, site='upgrade',
-                                 commit=partial(self._start_swap, max(upgrades)[1], s.map))
+                                 commit=partial(self._start_swap, recommendation.incoming.species, s.map,
+                                                recommendation.incoming_storage_slot, recommendation.outgoing.index))
+            elif self.strategy_mode != STRATEGIC_TRAINER_MODE:
+                weakest = reserve_to_deposit(s)
+                if weakest is not None:
+                    p = s.party[weakest]
+                    upgrades = [(potential(sid, s.party) + level * 10, sid) for sid, level in s.boxed_pokemon
+                                if level >= max(mon.level for mon in s.party) * 0.5
+                                and not any(mon.species == sid for mon in s.party)]
+                    if upgrades and max(upgrades)[0] > potential(p.species, [mon for i, mon in enumerate(s.party) if i != weakest]) + p.level * 10 + 80:
+                        choice.offer(Goal('party_upgrade', 'Bring a stronger reserve onto the team',
+                                          'Swap an underused reserve for a useful Pokémon already in storage',
+                                          ((s.map, 13, 4),), 'up', True), swap, site='upgrade',
+                                     commit=partial(self._start_swap, max(upgrades)[1], s.map))
         goal = choice.goal
         if in_league:
             # Between rooms the bag heals toward the boss check's bar (planning/boss.py treatment), the same
@@ -1634,11 +1680,61 @@ class StrategicPolicy(Policy):
         if behind is not None:
             self.next_goal = behind.to_dict()
 
-    def _start_swap(self, species, destination):
+    def _start_swap(self, species, destination, storage_slot=None, outgoing_index=None):
         self.pc.species, self.pc.destination = species, destination
+        self.pc.storage_slot = storage_slot
+        self.pc.outgoing_index = outgoing_index
+        self.pc.outgoing_species = None
+        if species is None or self.strategy_mode != STRATEGIC_TRAINER_MODE:
+            return
+        recommendation = self.swap_recommendation
+        self.pc.outgoing_species = recommendation.outgoing.species if recommendation else None
+        self.swap_decisions.append({
+            'status': 'accepted',
+            'incoming': recommendation.incoming_identity if recommendation else species,
+            'outgoing': recommendation.outgoing_identity if recommendation else outgoing_index,
+            'storage_slot': storage_slot,
+            'benefit': recommendation.expected_team_benefit if recommendation else None,
+            'reason': recommendation.reason if recommendation else 'Replacement goal started',
+        })
 
     def _end_swap(self):
         self._start_swap(None, None)
+
+    def _replacement_revalidate(self, snapshot):
+        """Re-score the exact pending swap immediately before PC withdrawal."""
+        if self.strategy_mode != STRATEGIC_TRAINER_MODE or YELLOW or not self.pc.species:
+            return False
+        party_rows = [asdict(mon) for mon in snapshot.party]
+        if self.pc.outgoing_index is not None and self.pc.outgoing_index >= len(party_rows):
+            previous = self.swap_recommendation.outgoing if self.swap_recommendation else None
+            if previous is not None:
+                party_rows.append({'species': previous.species, 'level': previous.level,
+                                   'battle_power': previous.battle_effectiveness,
+                                   'roles': previous.roles, 'coverage': previous.offensive_coverage,
+                                   'matchup_readiness': previous.matchup_readiness,
+                                   'hp': (previous.hp_ratio or 0) * 100, 'max_hp': 100,
+                                   'moves': (), 'pp': ()})
+        recommendation = evaluate_party_replacement(
+            party=party_rows,
+            storage=snapshot.storage_entries(),
+            opponent_level=0,
+            required_roles=('fighter',),
+            owner_preferences=self._preferences(),
+            game_version='red')
+        if not recommendation.accepted or recommendation.incoming is None or recommendation.outgoing is None:
+            self.swap_decisions.append({'status': 'rejected', 'incoming': self.pc.species,
+                                        'storage_slot': self.pc.storage_slot,
+                                        'reason': recommendation.reason})
+            return False
+        valid = (recommendation.incoming.species == self.pc.species
+                 and recommendation.incoming_storage_slot == self.pc.storage_slot
+                 and recommendation.outgoing.species == self.pc.outgoing_species)
+        if not valid:
+            self.swap_decisions.append({'status': 'rejected', 'incoming': self.pc.species,
+                                        'storage_slot': self.pc.storage_slot,
+                                        'reason': 'Revalidation selected a different identity or slot'})
+        return valid
 
     def _commit_release(self, spare):
         self.release_spare = spare
@@ -1855,6 +1951,10 @@ class StrategicPolicy(Policy):
 
         def finished(result, finished_machine):
             if not result.completed and finished_machine.inputs:
+                if self.pc.species:
+                    self.swap_decisions.append({'status': 'failed', 'incoming': self.pc.species,
+                                                'storage_slot': self.pc.storage_slot,
+                                                'reason': f'Interrupted PC swap: {result.outcome}'})
                 self.history.append({'time': ':'.join(f'{v:02d}' for v in s.playtime), 'place': s.map_name,
                                      'message': f'{purpose}: {result.outcome}',
                                      'response': 'Avoid this request for a while and replan'})

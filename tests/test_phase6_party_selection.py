@@ -1,5 +1,7 @@
 from pokesim.strategy import evaluate_party_replacement
 from pokesim.strategy.catching import duplicate_quality_upgrade
+from pokesim.policies.storage import StorageController
+from types import SimpleNamespace
 
 
 def mon(species, power, *, roles=(), coverage=(), level=40, **extra):
@@ -75,3 +77,44 @@ def test_original_mode_is_unchanged():
     result = evaluate_party_replacement(party=[mon('same', 200)], storage=[mon('reserve', 300)], mode='original')
     assert not result.accepted
     assert 'Original mode' in result.reason
+
+
+def storage_snapshot(entries, party_count=5):
+    return SimpleNamespace(
+        party=tuple(object() for _ in range(party_count)),
+        active_box=entries[0]['box'] if entries else 0,
+        boxed_pokemon=tuple((row['species'], row.get('level', 1)) for row in entries),
+        storage_entries=lambda: entries,
+    )
+
+
+def test_storage_controller_withdraws_the_exact_duplicate_slot():
+    controller = StorageController(species='Eevee', storage_slot=(1, 4))
+    snapshot = storage_snapshot([
+        {'box': 1, 'position': 3, 'species': 'Eevee', 'level': 20},
+        {'box': 1, 'position': 4, 'species': 'Eevee', 'level': 5},
+    ])
+    assert controller.target(snapshot, 'party_upgrade', None, {}) == 4
+
+
+def test_storage_controller_rejects_changed_storage_slot():
+    controller = StorageController(species='Eevee', storage_slot=(1, 4))
+    snapshot = storage_snapshot([{'box': 1, 'position': 4, 'species': 'Jolteon', 'level': 30}])
+    assert controller.target(snapshot, 'party_upgrade', None, {}) is None
+
+
+def test_storage_controller_revalidates_before_withdrawal():
+    controller = StorageController(species='Eevee', storage_slot=(0, 0),
+                                   replacement_validator=lambda snapshot: False)
+    snapshot = storage_snapshot([{'box': 0, 'position': 0, 'species': 'Eevee', 'level': 30}])
+    decision = controller.step(snapshot, SimpleNamespace(cursor=(0, 0)), 'pc', 'party_upgrade', None, {})
+    assert 'stale' in decision.reason
+
+
+def test_protected_outgoing_replacement_is_rejected_by_evaluator():
+    result = evaluate_party_replacement(
+        party=[mon('protected', 20, roles=('fighter',), protected=True)],
+        storage=[mon('reserve', 250, roles=('fighter',), box=0, position=0)],
+    )
+    assert not result.accepted
+    assert 'protected-safe' in result.reason
