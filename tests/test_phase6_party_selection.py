@@ -208,7 +208,7 @@ def test_integration_real_controller_recovers_outgoing_without_incoming_validati
     policy.pc.outgoing_identity = outgoing_key
     snapshot = storage_snapshot([{'box': 1, 'position': 7, 'species': outgoing.species,
                                  'identity': outgoing_key}], party_count=5)
-    snapshot.party = tuple(TransactionMon(f'party-{index}') for index in range(5))
+    snapshot.party = tuple(TransactionMon(f'party-{index}', dex=100 + index) for index in range(5))
     decision = policy.pc.step(snapshot, SimpleNamespace(cursor=(0, 0), menu_index=0, scroll=0),
                               'pc', 'party_upgrade', None, {})
     assert decision.request == ('withdraw', 7)
@@ -433,3 +433,43 @@ def test_hm_protection_does_not_require_remaining_pp():
     )
     assert result.accepted
     assert result.outgoing.species == 'weak'
+
+
+def test_real_validator_rejects_outgoing_identity_at_the_wrong_party_index():
+    outgoing = TransactionMon('Pidgey', dex=16)
+    incoming = TransactionMon('Eevee', dex=25, battle_power=240)
+    policy = StrategicPolicy(strategy_mode='strategic_trainer')
+    policy.pc.species = incoming.species
+    policy.pc.storage_slot = (1, 4)
+    policy.pc.outgoing_index = 2
+    policy.pc.incoming_identity = canonical_identity({
+        'species': incoming.species, 'trainer_id': incoming.trainer_id,
+        'dvs': incoming.dvs, 'dex': incoming.dex,
+    })
+    policy.pc.outgoing_identity = canonical_identity({
+        'species': outgoing.species, 'trainer_id': outgoing.trainer_id,
+        'dvs': outgoing.dvs, 'dex': outgoing.dex,
+    })
+    snapshot = storage_snapshot([transaction_entry(incoming, 1, 4)])
+    snapshot.party = (TransactionMon('party-0'), outgoing, TransactionMon('party-2'))
+    assert policy._replacement_revalidate(snapshot) is False
+    assert policy.swap_decisions[-1]['reason'] == 'Outgoing identity changed at its party index'
+
+
+def test_pending_replacement_survives_failed_withdrawal_when_outgoing_is_recoverable():
+    outgoing = TransactionMon('Pidgey', dex=16)
+    incoming = TransactionMon('Eevee', dex=25)
+    policy = StrategicPolicy(strategy_mode='strategic_trainer')
+    policy.pc.species = incoming.species
+    policy.pc.storage_slot = (2, 4)
+    policy.pc.destination = (10, 10)
+    policy.pc.incoming_identity = canonical_identity({
+        'species': incoming.species, 'trainer_id': incoming.trainer_id,
+        'dvs': incoming.dvs, 'dex': incoming.dex,
+    })
+    outgoing_entry = transaction_entry(outgoing, 2, 9)
+    policy.pc.outgoing_identity = outgoing_entry['identity']
+    snapshot = storage_snapshot([outgoing_entry])
+    snapshot.party = tuple(TransactionMon(f'party-{index}', dex=100 + index) for index in range(5))
+    assert policy._replacement_recovery_pending(snapshot) is True
+    assert policy.pc.species == incoming.species

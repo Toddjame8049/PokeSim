@@ -46,7 +46,7 @@ from .ledger import fighters, league_treatment
 from ..planning.arbiter import Candidate, Tier
 from ..planning.stance import FLEE_TRIES, STORY
 from .awareness import ActionWatch
-from .team import (held_requests, next_opponent, potential, readiness, release_note, requested_slots,
+from .team import (OPPONENTS, held_requests, next_opponent, potential, readiness, release_note, requested_slots,
                    reserve_to_deposit, storage_headroom, team_keys)
 from ..pcvalue import VisitTeam
 from ..screen import Screen, W_PLAYER_MON_NUMBER
@@ -59,6 +59,7 @@ from ..pc_list import guarded
 from ..shortcuts import ShortcutRunner, gen1_ui
 from .. import config
 from ..strategy import STRATEGIC_TRAINER_MODE, evaluate_party_replacement
+from ..strategy.team_evaluation import evaluate_snapshot
 
 # A trip to buy a TM or Champion shop supplies is expected to take 20000 frames. It is dropped once it
 # spent three times that, counted only while the trip is under way, without the item.
@@ -651,8 +652,13 @@ class StrategicPolicy(Policy):
             else:
                 slot = self.pc.storage_slot
                 entries = s.storage_entries()
-                present = bool(slot and any(entry.get('box') == slot[0] and entry.get('position') == slot[1]
-                                           and entry.get('species') == self.pc.species for entry in entries))
+                present = bool(slot and any(
+                    entry.get('box') == slot[0] and entry.get('position') == slot[1]
+                    and entry.get('species') == self.pc.species
+                    and (self.pc.incoming_identity is None
+                         or self._same_individual(entry.get('identity') or canonical_identity(entry),
+                                                   self.pc.incoming_identity))
+                    for entry in entries))
                 if (not present and self._replacement_final_valid(s)):
                     self.swap_decisions.append({'status': 'completed', 'incoming': self.pc.species,
                                                 'storage_slot': slot, 'reason': 'Incoming Pokemon is now in the party'})
@@ -663,7 +669,7 @@ class StrategicPolicy(Policy):
                     self.pc.outgoing_species = None
                     self.pc.incoming_identity = None
                     self.pc.outgoing_identity = None
-                elif not present or self.pc.destination is None:
+                elif (not present or self.pc.destination is None) and not self._replacement_recovery_pending(s):
                     self.swap_decisions.append({'status': 'failed', 'incoming': self.pc.species,
                                                 'storage_slot': slot, 'reason': 'Recommended storage slot is no longer valid'})
                     self.pc.species = None
@@ -1736,6 +1742,14 @@ class StrategicPolicy(Policy):
         outgoing_entry = next((row for row in storage_rows
                                if self._same_individual(row.get('identity'), self.pc.outgoing_identity)), None)
         incoming_in_party = self._incoming_in_party(snapshot)
+        if outgoing_in_party and self.pc.outgoing_index is not None:
+            index = self.pc.outgoing_index
+            if index < 0 or index >= len(party_rows) or not self._same_individual(
+                    party_rows[index].get('identity'), self.pc.outgoing_identity):
+                self.swap_decisions.append({'status': 'rejected', 'incoming': self.pc.species,
+                                            'storage_slot': self.pc.storage_slot,
+                                            'reason': 'Outgoing identity changed at its party index'})
+                return False
         if not incoming_at_slot:
             if outgoing_entry is not None and not incoming_in_party:
                 return True
@@ -1750,10 +1764,30 @@ class StrategicPolicy(Policy):
             return False
         if not outgoing_in_party and outgoing_entry is not None and self.pc.outgoing_index is not None:
             party_rows.insert(min(self.pc.outgoing_index, len(party_rows)), dict(outgoing_entry))
+        try:
+            opponent_level = OPPONENTS.get(next_opponent(snapshot), ('unknown', '', 0))[2]
+        except (AttributeError, KeyError, TypeError):
+            opponent_level = 0
+        try:
+            evaluated = evaluate_snapshot(snapshot, game_version='red')
+            for row, member in zip(party_rows, evaluated.members):
+                row.update(battle_power=member.battle_effectiveness,
+                           matchup_readiness=member.matchup_readiness,
+                           coverage=member.offensive_coverage,
+                           roles=member.roles,
+                           training_investment=member.training_investment)
+            for row, member in zip(storage_rows, evaluated.pc_alternatives):
+                row.update(battle_power=member.battle_effectiveness,
+                           matchup_readiness=member.matchup_readiness,
+                           coverage=member.offensive_coverage,
+                           roles=member.roles,
+                           training_investment=member.training_investment)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            pass
         recommendation = evaluate_party_replacement(
             party=party_rows,
             storage=storage_rows,
-            opponent_level=0,
+            opponent_level=opponent_level,
             required_roles=('fighter',),
             owner_preferences=self._preferences(),
             game_version='red')
@@ -1801,6 +1835,16 @@ class StrategicPolicy(Policy):
                 and any(self._same_individual(strategic_identity(mon), self.pc.incoming_identity)
                         for mon in snapshot.party))
 
+    def _replacement_recovery_pending(self, snapshot):
+        """Keep a failed withdrawal pending while the deposited outgoing member is recoverable."""
+        if self.pc.outgoing_identity is None or self._incoming_in_party(snapshot):
+            return False
+        for row in snapshot.storage_entries():
+            identities = (row.get('identity'), canonical_identity(row))
+            if any(self._same_individual(identity, self.pc.outgoing_identity) for identity in identities):
+                return True
+        return False
+
     def _replacement_final_valid(self, snapshot):
         """Require the intended incoming member and no duplicate outgoing party member."""
         if not self._incoming_in_party(snapshot):
@@ -1825,9 +1869,8 @@ class StrategicPolicy(Policy):
             scored = rated_by_slot.get(slot)
             if scored is not None:
                 row['pc_score'] = scored.score
-                row['pc_status'] = scored.status
+                row['release_protected'] = scored.status != 'spare'
                 row['pc_reason'] = scored.reason
-                row['protected'] = scored.status != 'spare'
             row['identity'] = row.get('identity') or canonical_identity(row) or (
                 row.get('species'), row.get('level'), row.get('nick'), row.get('max_hp'),
                 tuple(row.get('moves') or ()))
