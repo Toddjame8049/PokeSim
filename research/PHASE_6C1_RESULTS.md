@@ -20,23 +20,30 @@
   incoming identity. If the incoming withdrawal is unavailable after deposit,
   the controller can withdraw the deposited outgoing member from its current
   active-box slot.
+- Pre-deposit validation now checks the outgoing member in the party and the
+  incoming member in its intended slot. Post-deposit validation reconstructs
+  the original party at the recorded middle slot for re-evaluation.
+- Original mode retains its existing shortcut identity tuple and does not use
+  the Strategic Trainer validator.
 - Policy reset now preserves `strategy_mode`.
 
 ## Validation
 
-The new integration coverage adds 8 transaction tests. Focused Phase 6 tests
-and related PC tests passed: **66 passed, 1 skipped**. Compilation and
-`git diff --check` passed. Ruff could not run because `uv`, the project Ruff
-module, and a system Ruff executable are unavailable in this environment.
+The new integration coverage adds 14 transaction tests. Focused Phase 6 tests
+and related PC tests passed: **72 passed, 1 skipped**. Ruff passed with the
+cached Ruff executable. Compilation and `git diff --check` passed.
 
 Additional tests cover Original-mode withdrawal, exact outgoing deposit,
 duplicate species slots, cross-box changes, changed identities, stale
 revalidation, protected outgoing Pokemon, no-PP HM protection, and reset mode
 preservation.
 
-The requested baseline rerun could not be executed because Git could not create
-the temporary detached worktree under the repository's `.git/worktrees`
-directory. The focused post-fix run above is the available executable evidence.
+The real validator regression failed before the fix with `request is None`
+instead of `('deposit', 2)`, demonstrating that pre-deposit validation required
+the outgoing member to already be in storage. The same test passed after the
+lifecycle correction. The requested `uv.exe` was found at
+`C:\Users\todd\.local\bin\uv.exe`, but `uv run` could not acquire its cache
+lock due Windows access denial. The cached Ruff executable ran successfully.
 
 ## Remaining limitations
 

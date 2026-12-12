@@ -151,12 +151,15 @@ class StorageController:
                                   or same_identity(entry_identity, self.incoming_identity)
                                   or entry_identity == self.incoming_identity
                                   or individual(entry) == self.incoming_identity))
+                if entry.get('box') == box and entry.get('position') == position and incoming:
+                    return position
+            for entry in entries:
+                entry_identity = entry.get('identity') or individual(entry)
                 recovery = (self.outgoing_identity is not None
                             and (same_identity(entry_identity, self.outgoing_identity)
                                  or entry_identity == self.outgoing_identity))
-                if ((entry.get('box') == box and entry.get('position') == position and incoming)
-                        or (entry.get('box') == snapshot.active_box and recovery)):
-                    return entry.get('position') if recovery else position
+                if entry.get('box') == snapshot.active_box and recovery:
+                    return entry.get('position')
             return None
         candidates = [(level, i) for i, (species, level) in enumerate(snapshot.boxed_pokemon)
                       if (species == self.species if goal_key == 'party_upgrade'

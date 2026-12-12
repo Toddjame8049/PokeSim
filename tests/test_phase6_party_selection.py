@@ -106,16 +106,143 @@ class TransactionMon:
     hp: int = 100
     status: int = 0
     pp: tuple = (20,)
+    roles: tuple = ('fighter',)
+    coverage: tuple = ()
+    battle_power: int = 100
+    matchup_readiness: int = 80
 
 
 def transaction_entry(mon, box, position):
     return {'box': box, 'position': position, 'species': mon.species, 'level': mon.level,
             'nick': mon.nick, 'max_hp': mon.max_hp, 'moves': mon.moves,
             'trainer_id': mon.trainer_id, 'dvs': mon.dvs, 'dex': mon.dex,
+            'roles': mon.roles, 'coverage': mon.coverage, 'battle_power': mon.battle_power,
+            'matchup_readiness': mon.matchup_readiness, 'hp': mon.hp, 'pp': mon.pp,
             'identity': canonical_identity({
                 'species': mon.species, 'trainer_id': mon.trainer_id, 'dvs': mon.dvs,
                 'dex': mon.dex,
             })}
+
+
+def test_integration_real_strategic_policy_replaces_a_full_party():
+    outgoing = TransactionMon('Pidgey', dex=16, battle_power=20)
+    incoming = TransactionMon('Eevee', dex=25, battle_power=240, coverage=('water',))
+    party = tuple(TransactionMon(f'party-{index}', dex=index + 1, battle_power=20 if index == 2 else 100)
+                  for index in range(6))
+    entries = [transaction_entry(incoming, 1, 4)]
+    snapshot = storage_snapshot(entries, party_count=6)
+    snapshot.party = party[:2] + (outgoing,) + party[3:]
+    policy = StrategicPolicy(seed=1, strategy_mode='strategic_trainer')
+    incoming_key = canonical_identity({'species': incoming.species, 'trainer_id': incoming.trainer_id,
+                                       'dvs': incoming.dvs, 'dex': incoming.dex})
+    outgoing_key = canonical_identity({'species': outgoing.species, 'trainer_id': outgoing.trainer_id,
+                                       'dvs': outgoing.dvs, 'dex': outgoing.dex})
+    policy.pc.species = incoming.species
+    policy.pc.storage_slot = (1, 4)
+    policy.pc.outgoing_index = 2
+    policy.pc.incoming_identity = incoming_key
+    policy.pc.outgoing_identity = outgoing_key
+    policy.pc.outgoing_species = outgoing.species
+
+    before_deposit = policy.pc.step(snapshot, SimpleNamespace(cursor=(0, 0), menu_index=0, scroll=0),
+                                    'pc', 'party_upgrade', None, {})
+    assert before_deposit.request == ('deposit', 2)
+
+    deposited = transaction_entry(outgoing, 1, 7)
+    snapshot.party = party[:2] + party[3:]
+    snapshot.storage_entries = lambda: [transaction_entry(incoming, 1, 4), deposited]
+    policy.pc.operation = None
+    before_withdrawal = policy.pc.step(snapshot, SimpleNamespace(cursor=(0, 0), menu_index=0, scroll=0),
+                                       'pc', 'party_upgrade', None, {})
+    assert before_withdrawal.request == ('withdraw', 4)
+
+    snapshot.party = party[:2] + party[3:] + (incoming,)
+    snapshot.storage_entries = lambda: [deposited]
+    assert policy._replacement_final_valid(snapshot)
+
+
+def test_integration_real_controller_requests_cross_box_before_validation():
+    incoming = TransactionMon('Eevee')
+    policy = StrategicPolicy(seed=1, strategy_mode='strategic_trainer')
+    policy.pc.species = incoming.species
+    policy.pc.storage_slot = (2, 4)
+    policy.pc.incoming_identity = canonical_identity({'species': incoming.species,
+                                                      'trainer_id': incoming.trainer_id,
+                                                      'dvs': incoming.dvs, 'dex': incoming.dex})
+    snapshot = storage_snapshot([transaction_entry(incoming, 2, 4)], party_count=5)
+    snapshot.active_box = 1
+    decision = policy.pc.step(snapshot, SimpleNamespace(cursor=(0, 0), menu_index=0, scroll=0),
+                               'pc', 'party_upgrade', None, {})
+    assert decision.request == ('change_box', 2)
+
+
+def test_integration_real_controller_rejects_same_species_duplicate():
+    wanted = TransactionMon('Eevee', dvs=(1, 2, 3, 4, 5))
+    other = TransactionMon('Eevee', dvs=(5, 4, 3, 2, 1))
+    outgoing = TransactionMon('Pidgey', dex=16)
+    policy = StrategicPolicy(seed=1, strategy_mode='strategic_trainer')
+    policy.pc.species = wanted.species
+    policy.pc.storage_slot = (1, 4)
+    policy.pc.incoming_identity = canonical_identity({'species': wanted.species,
+                                                      'trainer_id': wanted.trainer_id,
+                                                      'dvs': wanted.dvs, 'dex': wanted.dex})
+    policy.pc.outgoing_identity = canonical_identity({'species': outgoing.species,
+                                                      'trainer_id': outgoing.trainer_id,
+                                                      'dvs': outgoing.dvs, 'dex': outgoing.dex})
+    snapshot = storage_snapshot([transaction_entry(other, 1, 4)], party_count=6)
+    snapshot.party = tuple(TransactionMon(f'party-{index}') for index in range(2)) + (outgoing,) + tuple(
+        TransactionMon(f'party-{index}') for index in range(3, 6))
+    decision = policy.pc.step(snapshot, SimpleNamespace(cursor=(0, 0), menu_index=0, scroll=0),
+                              'pc', 'party_upgrade', None, {})
+    assert decision.request is None
+
+
+def test_integration_real_controller_recovers_outgoing_without_incoming_validation():
+    outgoing = TransactionMon('Pidgey', dex=16)
+    outgoing_key = canonical_identity({'species': outgoing.species, 'trainer_id': outgoing.trainer_id,
+                                       'dvs': outgoing.dvs, 'dex': outgoing.dex})
+    policy = StrategicPolicy(seed=1, strategy_mode='strategic_trainer')
+    policy.pc.species = 'Eevee'
+    policy.pc.storage_slot = (1, 4)
+    policy.pc.incoming_identity = 'missing-incoming'
+    policy.pc.outgoing_identity = outgoing_key
+    snapshot = storage_snapshot([{'box': 1, 'position': 7, 'species': outgoing.species,
+                                 'identity': outgoing_key}], party_count=5)
+    snapshot.party = tuple(TransactionMon(f'party-{index}') for index in range(5))
+    decision = policy.pc.step(snapshot, SimpleNamespace(cursor=(0, 0), menu_index=0, scroll=0),
+                              'pc', 'party_upgrade', None, {})
+    assert decision.request == ('withdraw', 7)
+
+
+def test_integration_real_controller_prefers_incoming_over_recovery_candidate():
+    outgoing = TransactionMon('Pidgey', dex=16)
+    incoming = TransactionMon('Eevee')
+    outgoing_key = canonical_identity({'species': outgoing.species, 'trainer_id': outgoing.trainer_id,
+                                       'dvs': outgoing.dvs, 'dex': outgoing.dex})
+    incoming_key = canonical_identity({'species': incoming.species, 'trainer_id': incoming.trainer_id,
+                                       'dvs': incoming.dvs, 'dex': incoming.dex})
+    controller = StorageController(species=incoming.species, storage_slot=(1, 4),
+                                   incoming_identity=incoming_key, outgoing_identity=outgoing_key)
+    snapshot = storage_snapshot([transaction_entry(outgoing, 1, 7), transaction_entry(incoming, 1, 4)],
+                                party_count=5)
+    assert controller.target(snapshot, 'party_upgrade', None, {}) == 4
+
+
+def test_integration_original_controller_preserves_shortcut_transaction():
+    policy = StrategicPolicy(seed=1, strategy_mode='original')
+    policy.pc.species = 'Eevee'
+    policy.pc.storage_slot = (1, 4)
+    policy.pc.outgoing_index = 2
+    snapshot = storage_snapshot([{'box': 1, 'position': 4, 'species': 'Eevee', 'level': 30}], party_count=6)
+    snapshot.party = tuple(TransactionMon(f'party-{index}') for index in range(6))
+    deposit = policy.pc.step(snapshot, SimpleNamespace(cursor=(0, 0), menu_index=0, scroll=0),
+                              'pc', 'party_upgrade', None, {})
+    assert deposit.request == ('deposit', 2)
+    snapshot.party = tuple(object() for _ in range(5))
+    policy.pc.operation = None
+    withdraw = policy.pc.step(snapshot, SimpleNamespace(cursor=(0, 0), menu_index=0, scroll=0),
+                              'pc', 'party_upgrade', None, {})
+    assert withdraw.request == ('withdraw', 4)
 
 
 def test_integration_original_deposit_and_withdraw_sequence():

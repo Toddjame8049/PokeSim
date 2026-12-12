@@ -124,12 +124,14 @@ def wait():
 
 
 def individual(mon):
-    """Use the durable individual key, with the old menu fallback for incomplete records."""
-    record = asdict(mon) if not isinstance(mon, dict) else mon
-    key = canonical_identity(record)
-    if key is not None:
-        return key
+    """The original shortcut identity used by menu actions."""
     return (mon.species, mon.level, mon.nick, mon.max_hp, tuple(mon.moves))
+
+
+def strategic_identity(mon):
+    """The canonical individual identity used by Strategic Trainer transactions."""
+    record = asdict(mon) if not isinstance(mon, dict) else mon
+    return canonical_identity(record) or individual(mon)
 
 
 # The Pokémon Center maps, the Indigo Plateau lobby among them. Stepping into one starts a boss heal leg.
@@ -651,7 +653,7 @@ class StrategicPolicy(Policy):
                 entries = s.storage_entries()
                 present = bool(slot and any(entry.get('box') == slot[0] and entry.get('position') == slot[1]
                                            and entry.get('species') == self.pc.species for entry in entries))
-                if (not present and self._incoming_in_party(s)):
+                if (not present and self._replacement_final_valid(s)):
                     self.swap_decisions.append({'status': 'completed', 'incoming': self.pc.species,
                                                 'storage_slot': slot, 'reason': 'Incoming Pokemon is now in the party'})
                     self.pc.species = None
@@ -1718,40 +1720,36 @@ class StrategicPolicy(Policy):
         self._start_swap(None, None)
 
     def _replacement_revalidate(self, snapshot):
-        """Re-score the exact pending swap immediately before PC withdrawal."""
+        """Validate the current phase of the pending swap without requiring future state."""
         if self.strategy_mode != STRATEGIC_TRAINER_MODE or YELLOW or not self.pc.species:
             return False
         party_rows = self._replacement_party_rows(snapshot)
-        if self.pc.outgoing_index is not None and self.pc.outgoing_index >= len(party_rows):
-            previous = self.swap_recommendation.outgoing if self.swap_recommendation else None
-            if previous is not None:
-                party_rows.append({'species': previous.species, 'level': previous.level,
-                                   'battle_power': previous.battle_effectiveness,
-                                   'roles': previous.roles, 'coverage': previous.offensive_coverage,
-                                   'matchup_readiness': previous.matchup_readiness,
-                                   'hp': (previous.hp_ratio or 0) * 100, 'max_hp': 100,
-                                   'moves': (), 'pp': ()})
         storage_rows = self._replacement_storage_rows(snapshot)
         slot_entry = next((row for row in storage_rows
                            if (row.get('box'), row.get('position')) == self.pc.storage_slot), None)
-        if slot_entry is None or slot_entry.get('species') != self.pc.species:
+        incoming_at_slot = (slot_entry is not None and slot_entry.get('species') == self.pc.species
+                            and (self.pc.incoming_identity is None
+                                 or self._same_individual(slot_entry.get('identity'), self.pc.incoming_identity)))
+        outgoing_in_party = (self.pc.outgoing_identity is None
+                             or any(self._same_individual(row.get('identity'), self.pc.outgoing_identity)
+                                    for row in party_rows))
+        outgoing_entry = next((row for row in storage_rows
+                               if self._same_individual(row.get('identity'), self.pc.outgoing_identity)), None)
+        incoming_in_party = self._incoming_in_party(snapshot)
+        if not incoming_at_slot:
+            if outgoing_entry is not None and not incoming_in_party:
+                return True
             self.swap_decisions.append({'status': 'rejected', 'incoming': self.pc.species,
                                         'storage_slot': self.pc.storage_slot,
                                         'reason': 'Incoming identity or storage slot changed'})
             return False
-        if self.pc.outgoing_identity is not None \
-                and not any(same_identity(row.get('identity'), self.pc.outgoing_identity)
-                            or row.get('identity') == self.pc.outgoing_identity
-                            for row in storage_rows):
+        if not outgoing_in_party and outgoing_entry is None:
             self.swap_decisions.append({'status': 'rejected', 'incoming': self.pc.species,
                                         'storage_slot': self.pc.storage_slot,
                                         'reason': 'Outgoing Pokemon was not deposited at the expected identity'})
             return False
-        if self.pc.incoming_identity is not None and slot_entry.get('identity') != self.pc.incoming_identity:
-            self.swap_decisions.append({'status': 'rejected', 'incoming': self.pc.species,
-                                        'storage_slot': self.pc.storage_slot,
-                                        'reason': 'Incoming Pokemon identity changed'})
-            return False
+        if not outgoing_in_party and outgoing_entry is not None and self.pc.outgoing_index is not None:
+            party_rows.insert(min(self.pc.outgoing_index, len(party_rows)), dict(outgoing_entry))
         recommendation = evaluate_party_replacement(
             party=party_rows,
             storage=storage_rows,
@@ -1764,9 +1762,9 @@ class StrategicPolicy(Policy):
                                         'storage_slot': self.pc.storage_slot,
                                         'reason': recommendation.reason})
             return False
-        valid = (recommendation.incoming.species == self.pc.species
+        valid = (self._same_individual(recommendation.incoming_identity, self.pc.incoming_identity)
                  and recommendation.incoming_storage_slot == self.pc.storage_slot
-                 and recommendation.outgoing.species == self.pc.outgoing_species)
+                 and self._same_individual(recommendation.outgoing.identity, self.pc.outgoing_identity))
         if not valid:
             self.swap_decisions.append({'status': 'rejected', 'incoming': self.pc.species,
                                         'storage_slot': self.pc.storage_slot,
@@ -1786,7 +1784,7 @@ class StrategicPolicy(Policy):
         rows = []
         for mon in snapshot.party:
             row = asdict(mon)
-            row['identity'] = individual(mon)
+            row['identity'] = strategic_identity(mon)
             row['starter'] = mon.species in starter_family
             row['protected'] = row['starter']
             row['hm_protected'] = False
@@ -1800,7 +1798,20 @@ class StrategicPolicy(Policy):
     def _incoming_in_party(self, snapshot):
         """Complete a pending strategic swap only for the selected individual."""
         return (self.pc.incoming_identity is not None
-                and any(individual(mon) == self.pc.incoming_identity for mon in snapshot.party))
+                and any(self._same_individual(strategic_identity(mon), self.pc.incoming_identity)
+                        for mon in snapshot.party))
+
+    def _replacement_final_valid(self, snapshot):
+        """Require the intended incoming member and no duplicate outgoing party member."""
+        if not self._incoming_in_party(snapshot):
+            return False
+        return (self.pc.outgoing_identity is None
+                or not any(self._same_individual(strategic_identity(mon), self.pc.outgoing_identity)
+                           for mon in snapshot.party))
+
+    @staticmethod
+    def _same_individual(current, wanted):
+        return current == wanted or same_identity(current, wanted)
 
     def _replacement_storage_rows(self, snapshot):
         rows = snapshot.storage_entries()
@@ -1817,8 +1828,9 @@ class StrategicPolicy(Policy):
                 row['pc_status'] = scored.status
                 row['pc_reason'] = scored.reason
                 row['protected'] = scored.status != 'spare'
-            row['identity'] = canonical_identity(row) or (row.get('species'), row.get('level'), row.get('nick'),
-                                                           row.get('max_hp'), tuple(row.get('moves') or ()))
+            row['identity'] = row.get('identity') or canonical_identity(row) or (
+                row.get('species'), row.get('level'), row.get('nick'), row.get('max_hp'),
+                tuple(row.get('moves') or ()))
         return rows
 
     def _commit_release(self, spare):
