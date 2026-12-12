@@ -1,15 +1,27 @@
 """PC menu state and partner selection with explicit goals and protection data."""
 from dataclasses import dataclass, field
 
+from pokecore.identity import same as same_identity
+
 from .menus import MenuDecision, select, tap
 from .collection import Collection
 from .progression import fly_free, spent_items
 from .team import hunt_focus, release_rated, release_target, reserve_to_deposit
 from . import league_rotation
 from ..strategy_data import SPECIES
+from ..trade.preferences import identity as canonical_identity
 
 
 FIELD_MOVE_GOALS = {'party_cut': 15, 'party_fly': 19, 'party_surf': 57, 'party_strength': 70}
+
+
+def individual(record):
+    """Return the canonical individual key, with the old menu fallback for incomplete records."""
+    key = canonical_identity(record)
+    if key is not None:
+        return key
+    return (record.get('species'), record.get('level'), record.get('nick'), record.get('max_hp'),
+            tuple(record.get('moves') or ()))
 
 
 def field_partners(snapshot, goal_key):
@@ -133,12 +145,18 @@ class StorageController:
                 return None
             entries = snapshot.storage_entries()
             for entry in entries:
-                if (entry.get('box') == box and entry.get('position') == position
-                        and entry.get('species') == self.species
-                        and (self.incoming_identity is None or entry.get('identity') == self.incoming_identity
-                             or (entry.get('species'), entry.get('level'), entry.get('nick'),
-                                 entry.get('max_hp'), tuple(entry.get('moves') or ())) == self.incoming_identity)):
-                    return position
+                entry_identity = entry.get('identity') or individual(entry)
+                incoming = (entry.get('species') == self.species
+                             and (self.incoming_identity is None
+                                  or same_identity(entry_identity, self.incoming_identity)
+                                  or entry_identity == self.incoming_identity
+                                  or individual(entry) == self.incoming_identity))
+                recovery = (self.outgoing_identity is not None
+                            and (same_identity(entry_identity, self.outgoing_identity)
+                                 or entry_identity == self.outgoing_identity))
+                if ((entry.get('box') == box and entry.get('position') == position and incoming)
+                        or (entry.get('box') == snapshot.active_box and recovery)):
+                    return entry.get('position') if recovery else position
             return None
         candidates = [(level, i) for i, (species, level) in enumerate(snapshot.boxed_pokemon)
                       if (species == self.species if goal_key == 'party_upgrade'
@@ -187,6 +205,10 @@ class StorageController:
         if kind == 'pc':
             if not goal_key.startswith('party_') or screen.cursor and screen.cursor[0] == 10:
                 return MenuDecision(tap('b'))
+            if (goal_key == 'party_upgrade' and self.storage_slot is not None
+                    and self.storage_slot[0] != snapshot.active_box):
+                return self.change_box(screen, self.storage_slot[0],
+                                       'Open the box holding the selected replacement')
             if goal_key == 'party_release':
                 release = self._release(snapshot, project, preferences, collection)
                 if release is None:

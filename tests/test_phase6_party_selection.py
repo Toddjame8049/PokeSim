@@ -3,6 +3,9 @@ from pokesim.strategy.catching import duplicate_quality_upgrade
 from pokesim.policies.storage import StorageController
 from pokesim.policies.strategic import StrategicPolicy
 from types import SimpleNamespace
+from dataclasses import dataclass
+
+from pokesim.trade.preferences import identity as canonical_identity
 
 
 def mon(species, power, *, roles=(), coverage=(), level=40, **extra):
@@ -88,6 +91,143 @@ def storage_snapshot(entries, party_count=5):
         boxed_pokemon=tuple((row['species'], row.get('level', 1)) for row in entries),
         storage_entries=lambda: entries,
     )
+
+
+@dataclass
+class TransactionMon:
+    species: str
+    level: int = 30
+    nick: str = ''
+    max_hp: int = 100
+    moves: tuple = (1,)
+    trainer_id: int = 7
+    dvs: tuple = (1, 2, 3, 4, 5)
+    dex: int = 25
+    hp: int = 100
+    status: int = 0
+    pp: tuple = (20,)
+
+
+def transaction_entry(mon, box, position):
+    return {'box': box, 'position': position, 'species': mon.species, 'level': mon.level,
+            'nick': mon.nick, 'max_hp': mon.max_hp, 'moves': mon.moves,
+            'trainer_id': mon.trainer_id, 'dvs': mon.dvs, 'dex': mon.dex,
+            'identity': canonical_identity({
+                'species': mon.species, 'trainer_id': mon.trainer_id, 'dvs': mon.dvs,
+                'dex': mon.dex,
+            })}
+
+
+def test_integration_original_deposit_and_withdraw_sequence():
+    controller = StorageController(operation='deposit', species='Eevee', storage_slot=(1, 4), outgoing_index=2)
+    snapshot = storage_snapshot([{'box': 1, 'position': 4, 'species': 'Eevee', 'level': 30}], party_count=6)
+    deposited = controller.step(snapshot, SimpleNamespace(cursor=(0, 0)), 'pc', 'party_upgrade', None, {})
+    assert deposited.request == ('deposit', 2)
+
+    snapshot.party = tuple(object() for _ in range(5))
+    controller.operation = None
+    withdrawn = controller.step(snapshot, SimpleNamespace(cursor=(0, 0)), 'pc', 'party_upgrade', None, {})
+    assert withdrawn.request == ('withdraw', 4)
+
+
+def test_integration_strategic_sequence_uses_exact_identity_for_both_halves():
+    outgoing = TransactionMon('Pidgey', dex=16)
+    incoming = TransactionMon('Eevee', dex=25)
+    incoming_key = canonical_identity({'species': incoming.species, 'trainer_id': incoming.trainer_id,
+                                       'dvs': incoming.dvs, 'dex': incoming.dex})
+    outgoing_key = canonical_identity({'species': outgoing.species, 'trainer_id': outgoing.trainer_id,
+                                       'dvs': outgoing.dvs, 'dex': outgoing.dex})
+    entries = [transaction_entry(incoming, 2, 4)]
+    controller = StorageController(operation='deposit', species='Eevee', storage_slot=(2, 4),
+                                   outgoing_index=2, outgoing_identity=outgoing_key,
+                                   incoming_identity=incoming_key,
+                                   replacement_validator=lambda snapshot: True)
+    snapshot = storage_snapshot(entries, party_count=6)
+    snapshot.active_box = 2
+    deposited = controller.step(snapshot, SimpleNamespace(cursor=(0, 0)), 'pc', 'party_upgrade', None, {})
+    assert deposited.request == ('deposit', 2)
+
+    snapshot.party = tuple(object() for _ in range(5))
+    controller.operation = None
+    withdrawn = controller.step(snapshot, SimpleNamespace(cursor=(0, 0)), 'pc', 'party_upgrade', None, {})
+    assert withdrawn.request == ('withdraw', 4)
+
+
+def test_integration_strategic_sequence_requests_cross_box_change_before_withdrawal():
+    incoming = TransactionMon('Eevee')
+    controller = StorageController(species='Eevee', storage_slot=(2, 4),
+                                   incoming_identity=canonical_identity({
+                                       'species': incoming.species, 'trainer_id': incoming.trainer_id,
+                                       'dvs': incoming.dvs, 'dex': incoming.dex,
+                                   }))
+    snapshot = storage_snapshot([transaction_entry(incoming, 2, 4)])
+    snapshot.active_box = 1
+    decision = controller.step(snapshot, SimpleNamespace(cursor=(0, 0), menu_index=0, scroll=0),
+                               'pc', 'party_upgrade', None, {})
+    assert decision.request == ('change_box', 2)
+
+
+def test_integration_same_species_identity_mismatch_is_rejected():
+    wanted = TransactionMon('Eevee', level=40)
+    other = TransactionMon('Eevee', level=40, dvs=(5, 4, 3, 2, 1))
+    controller = StorageController(species='Eevee', storage_slot=(1, 4),
+                                   incoming_identity=canonical_identity({
+                                       'species': wanted.species, 'trainer_id': wanted.trainer_id,
+                                       'dvs': wanted.dvs, 'dex': wanted.dex,
+                                   }))
+    snapshot = storage_snapshot([transaction_entry(other, 1, 4)])
+    assert controller.target(snapshot, 'party_upgrade', None, {}) is None
+
+
+def test_integration_middle_party_slot_is_validated_after_deposit():
+    policy = StrategicPolicy(seed=1, strategy_mode='strategic_trainer')
+    policy.pc.species = 'Eevee'
+    policy.pc.storage_slot = (1, 4)
+    policy.pc.outgoing_index = 2
+    policy.pc.outgoing_identity = 'deposited-outgoing'
+    snapshot = storage_snapshot([{'box': 1, 'position': 4, 'species': 'Eevee', 'identity': 'incoming'}], party_count=5)
+    snapshot.party = tuple(TransactionMon(f'party-{index}') for index in range(5))
+    assert policy._replacement_revalidate(snapshot) is False
+
+
+def test_integration_owner_locked_outgoing_is_not_selected():
+    outgoing = TransactionMon('Pidgey', dex=16)
+    incoming = TransactionMon('Eevee', dex=25)
+    outgoing_row = {'species': outgoing.species, 'identity': canonical_identity({
+        'species': outgoing.species, 'trainer_id': outgoing.trainer_id,
+        'dvs': outgoing.dvs, 'dex': outgoing.dex,
+    })}
+    result = evaluate_party_replacement(
+        party=[outgoing_row], storage=[incoming.__dict__ | {'box': 1, 'position': 1}],
+        owner_preferences={outgoing_row['identity']: {'state': 'locked'}},
+    )
+    assert not result.accepted
+
+
+def test_integration_failed_withdrawal_recovers_deposited_outgoing():
+    outgoing = TransactionMon('Pidgey', dex=16)
+    outgoing_key = canonical_identity({'species': outgoing.species, 'trainer_id': outgoing.trainer_id,
+                                       'dvs': outgoing.dvs, 'dex': outgoing.dex})
+    controller = StorageController(species='Eevee', storage_slot=(1, 4), outgoing_index=2,
+                                   outgoing_identity=outgoing_key, incoming_identity='missing-incoming')
+    snapshot = storage_snapshot([{'box': 1, 'position': 7, 'species': 'Pidgey', 'identity': outgoing_key}], party_count=5)
+    decision = controller.step(snapshot, SimpleNamespace(cursor=(0, 0)), 'pc', 'party_upgrade', None, {})
+    assert decision.request == ('withdraw', 7)
+
+
+def test_integration_completion_requires_exact_incoming_identity():
+    policy = StrategicPolicy(seed=1, strategy_mode='strategic_trainer')
+    policy.pc.species = 'Eevee'
+    policy.pc.storage_slot = (1, 4)
+    policy.pc.incoming_identity = 'wanted'
+    policy.pc.destination = 1
+    incoming = TransactionMon('Eevee')
+    snapshot = SimpleNamespace(storage_entries=lambda: [], party=(incoming,))
+    assert not policy._incoming_in_party(snapshot)
+    policy.pc.incoming_identity = canonical_identity({'species': incoming.species,
+                                                      'trainer_id': incoming.trainer_id,
+                                                      'dvs': incoming.dvs, 'dex': incoming.dex})
+    assert policy._incoming_in_party(snapshot)
 
 
 def test_storage_controller_withdraws_the_exact_duplicate_slot():

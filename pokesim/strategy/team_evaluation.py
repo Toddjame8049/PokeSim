@@ -13,6 +13,8 @@ from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Iterable, Mapping
 
+from pokecore.identity import same as same_identity
+
 from ..battle_power import battle_power
 from ..pokemon import TYPES, stored_strength
 from ..strategy_data import MOVES, SPECIES
@@ -461,7 +463,8 @@ def evaluate_party_replacement(*, party: Iterable[Any], storage: Iterable[Any] =
             protection = []
             if outgoing.protected:
                 protection.append('outgoing Pokemon is protected')
-            if outgoing.species in preference_keys:
+            if any((outgoing.identity == key or same_identity(outgoing.identity, key))
+                   for key in preference_keys):
                 protection.append('owner preference protects outgoing Pokemon')
             remaining = [member for index, member in enumerate(baseline.members) if index != outgoing_index]
             remaining_roles = set().union(*(set(member.roles) for member in remaining)) if remaining else set()

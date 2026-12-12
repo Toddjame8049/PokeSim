@@ -11,11 +11,13 @@ from pokecore.shortcuts import (BuyItem, ChangeBox, ChooseMove, DepositItem, Dep
 from ..runtime.policy import Action, Policy
 from ..planning.ledger import box_wanted
 from pokecore.textmatch import ScreenText
+from pokecore.identity import same as same_identity
 from .battle import (BALLS, W_BATTLE_MON, W_ENEMY_MON, Decision, choose_battle,
                      enemy_dvs, field_cure, healing_item, hurts, needs_healing, ranked_moves, read_battler, replacement_slot,
                      useful_capture)
 from .navigation import DIRS, FACING, PAIR_COLLISIONS, WATER_TILES, WATER_TILESETS, Navigator
 from .naming import NamingController
+from ..trade.preferences import identity as canonical_identity
 from .pickups import Pickups
 from .puzzles import MANSION_MAPS, VICTORY_MAPS, BoulderPlanner, MansionPlanner, open_switches, seafoam_current_task
 from .move_development import hm_upgrade, move_name
@@ -122,8 +124,12 @@ def wait():
 
 
 def individual(mon):
-    """Enough to tell two party members of one species apart for the length of a menu."""
-    return mon.species, mon.level, mon.nick, mon.max_hp, tuple(mon.moves)
+    """Use the durable individual key, with the old menu fallback for incomplete records."""
+    record = asdict(mon) if not isinstance(mon, dict) else mon
+    key = canonical_identity(record)
+    if key is not None:
+        return key
+    return (mon.species, mon.level, mon.nick, mon.max_hp, tuple(mon.moves))
 
 
 # The Pokémon Center maps, the Indigo Plateau lobby among them. Stepping into one starts a boss heal leg.
@@ -645,7 +651,7 @@ class StrategicPolicy(Policy):
                 entries = s.storage_entries()
                 present = bool(slot and any(entry.get('box') == slot[0] and entry.get('position') == slot[1]
                                            and entry.get('species') == self.pc.species for entry in entries))
-                if (not present and any(p.species == self.pc.species for p in s.party)):
+                if (not present and self._incoming_in_party(s)):
                     self.swap_decisions.append({'status': 'completed', 'incoming': self.pc.species,
                                                 'storage_slot': slot, 'reason': 'Incoming Pokemon is now in the party'})
                     self.pc.species = None
@@ -1733,9 +1739,10 @@ class StrategicPolicy(Policy):
                                         'storage_slot': self.pc.storage_slot,
                                         'reason': 'Incoming identity or storage slot changed'})
             return False
-        if self.pc.outgoing_identity is not None and self.pc.outgoing_index is not None \
-                and self.pc.outgoing_index >= len(snapshot.party) \
-                and not any(row.get('identity') == self.pc.outgoing_identity for row in storage_rows):
+        if self.pc.outgoing_identity is not None \
+                and not any(same_identity(row.get('identity'), self.pc.outgoing_identity)
+                            or row.get('identity') == self.pc.outgoing_identity
+                            for row in storage_rows):
             self.swap_decisions.append({'status': 'rejected', 'incoming': self.pc.species,
                                         'storage_slot': self.pc.storage_slot,
                                         'reason': 'Outgoing Pokemon was not deposited at the expected identity'})
@@ -1790,6 +1797,11 @@ class StrategicPolicy(Policy):
                                       for move in held_hm)
         return rows
 
+    def _incoming_in_party(self, snapshot):
+        """Complete a pending strategic swap only for the selected individual."""
+        return (self.pc.incoming_identity is not None
+                and any(individual(mon) == self.pc.incoming_identity for mon in snapshot.party))
+
     def _replacement_storage_rows(self, snapshot):
         rows = snapshot.storage_entries()
         try:
@@ -1805,8 +1817,8 @@ class StrategicPolicy(Policy):
                 row['pc_status'] = scored.status
                 row['pc_reason'] = scored.reason
                 row['protected'] = scored.status != 'spare'
-            row['identity'] = (row.get('species'), row.get('level'), row.get('nick'),
-                               row.get('max_hp'), tuple(row.get('moves') or ()))
+            row['identity'] = canonical_identity(row) or (row.get('species'), row.get('level'), row.get('nick'),
+                                                           row.get('max_hp'), tuple(row.get('moves') or ()))
         return rows
 
     def _commit_release(self, spare):
