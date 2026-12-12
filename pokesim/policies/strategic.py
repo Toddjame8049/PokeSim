@@ -1068,10 +1068,11 @@ class StrategicPolicy(Policy):
                 and choice.wins(swap)
                 and 'Pokecenter' in WORLD.get(s.map, {}).get('name', '') and WORLD[s.map]['width'] == 14):
             if self.strategy_mode == STRATEGIC_TRAINER_MODE and not YELLOW:
+                party_rows, storage_rows, opponent_level = self._replacement_evaluation_inputs(s)
                 recommendation = evaluate_party_replacement(
-                    party=self._replacement_party_rows(s),
-                    storage=self._replacement_storage_rows(s),
-                    opponent_level=0,
+                    party=party_rows,
+                    storage=storage_rows,
+                    opponent_level=opponent_level,
                     required_roles=('fighter',),
                     owner_preferences=self._preferences(),
                     game_version='red')
@@ -1707,6 +1708,7 @@ class StrategicPolicy(Policy):
         self.pc.outgoing_species = None
         self.pc.incoming_identity = None
         self.pc.outgoing_identity = None
+        self.pc.recovery_required = False
         if species is None or self.strategy_mode != STRATEGIC_TRAINER_MODE:
             return
         recommendation = self.swap_recommendation
@@ -1729,8 +1731,7 @@ class StrategicPolicy(Policy):
         """Validate the current phase of the pending swap without requiring future state."""
         if self.strategy_mode != STRATEGIC_TRAINER_MODE or YELLOW or not self.pc.species:
             return False
-        party_rows = self._replacement_party_rows(snapshot)
-        storage_rows = self._replacement_storage_rows(snapshot)
+        party_rows, storage_rows, opponent_level = self._replacement_evaluation_inputs(snapshot)
         slot_entry = next((row for row in storage_rows
                            if (row.get('box'), row.get('position')) == self.pc.storage_slot), None)
         incoming_at_slot = (slot_entry is not None and slot_entry.get('species') == self.pc.species
@@ -1742,6 +1743,8 @@ class StrategicPolicy(Policy):
         outgoing_entry = next((row for row in storage_rows
                                if self._same_individual(row.get('identity'), self.pc.outgoing_identity)), None)
         incoming_in_party = self._incoming_in_party(snapshot)
+        if self.pc.recovery_required and not outgoing_in_party and outgoing_entry is not None:
+            return True
         if outgoing_in_party and self.pc.outgoing_index is not None:
             index = self.pc.outgoing_index
             if index < 0 or index >= len(party_rows) or not self._same_individual(
@@ -1752,6 +1755,7 @@ class StrategicPolicy(Policy):
                 return False
         if not incoming_at_slot:
             if outgoing_entry is not None and not incoming_in_party:
+                self.pc.recovery_required = True
                 return True
             self.swap_decisions.append({'status': 'rejected', 'incoming': self.pc.species,
                                         'storage_slot': self.pc.storage_slot,
@@ -1764,26 +1768,6 @@ class StrategicPolicy(Policy):
             return False
         if not outgoing_in_party and outgoing_entry is not None and self.pc.outgoing_index is not None:
             party_rows.insert(min(self.pc.outgoing_index, len(party_rows)), dict(outgoing_entry))
-        try:
-            opponent_level = OPPONENTS.get(next_opponent(snapshot), ('unknown', '', 0))[2]
-        except (AttributeError, KeyError, TypeError):
-            opponent_level = 0
-        try:
-            evaluated = evaluate_snapshot(snapshot, game_version='red')
-            for row, member in zip(party_rows, evaluated.members):
-                row.update(battle_power=member.battle_effectiveness,
-                           matchup_readiness=member.matchup_readiness,
-                           coverage=member.offensive_coverage,
-                           roles=member.roles,
-                           training_investment=member.training_investment)
-            for row, member in zip(storage_rows, evaluated.pc_alternatives):
-                row.update(battle_power=member.battle_effectiveness,
-                           matchup_readiness=member.matchup_readiness,
-                           coverage=member.offensive_coverage,
-                           roles=member.roles,
-                           training_investment=member.training_investment)
-        except (KeyError, TypeError, ValueError, AttributeError):
-            pass
         recommendation = evaluate_party_replacement(
             party=party_rows,
             storage=storage_rows,
@@ -1792,6 +1776,8 @@ class StrategicPolicy(Policy):
             owner_preferences=self._preferences(),
             game_version='red')
         if not recommendation.accepted or recommendation.incoming is None or recommendation.outgoing is None:
+            if not outgoing_in_party and outgoing_entry is not None:
+                self.pc.recovery_required = True
             self.swap_decisions.append({'status': 'rejected', 'incoming': self.pc.species,
                                         'storage_slot': self.pc.storage_slot,
                                         'reason': recommendation.reason})
@@ -1800,10 +1786,41 @@ class StrategicPolicy(Policy):
                  and recommendation.incoming_storage_slot == self.pc.storage_slot
                  and self._same_individual(recommendation.outgoing.identity, self.pc.outgoing_identity))
         if not valid:
+            if not outgoing_in_party and outgoing_entry is not None:
+                self.pc.recovery_required = True
             self.swap_decisions.append({'status': 'rejected', 'incoming': self.pc.species,
                                         'storage_slot': self.pc.storage_slot,
                                         'reason': 'Revalidation selected a different identity or slot'})
         return valid
+
+    def _replacement_evaluation_inputs(self, snapshot):
+        """Build the shared real-state inputs used for selection and revalidation."""
+        party_rows = self._replacement_party_rows(snapshot)
+        storage_rows = self._replacement_storage_rows(snapshot)
+        try:
+            opponent_level = OPPONENTS.get(next_opponent(snapshot), ('unknown', '', 0))[2]
+        except (AttributeError, KeyError, TypeError):
+            opponent_level = 0
+        try:
+            evaluated = evaluate_snapshot(snapshot, game_version='red')
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return party_rows, storage_rows, opponent_level
+        self._merge_replacement_evaluations(party_rows, evaluated.members)
+        self._merge_replacement_evaluations(storage_rows, evaluated.pc_alternatives)
+        return party_rows, storage_rows, opponent_level
+
+    def _merge_replacement_evaluations(self, rows, evaluations):
+        """Apply live evaluator results by canonical individual identity, never by position."""
+        for row in rows:
+            evaluated = next((candidate for candidate in evaluations
+                              if self._same_individual(candidate.identity, row.get('identity'))), None)
+            if evaluated is None:
+                continue
+            row.update(battle_power=evaluated.battle_effectiveness,
+                       matchup_readiness=evaluated.matchup_readiness,
+                       coverage=evaluated.offensive_coverage,
+                       roles=evaluated.roles,
+                       training_investment=evaluated.training_investment)
 
     def _replacement_party_rows(self, snapshot):
         """Adapt live party records with the protections used by PC worth."""

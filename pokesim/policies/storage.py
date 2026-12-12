@@ -54,6 +54,7 @@ class StorageController:
     outgoing_species: int | str | None = None
     outgoing_identity: object = None
     incoming_identity: object = None
+    recovery_required: bool = False
     replacement_validator: object = field(default=None, compare=False, repr=False)
 
     def _release(self, snapshot, project, preferences, collection):
@@ -144,6 +145,13 @@ class StorageController:
             if box != snapshot.active_box or len(snapshot.party) >= 6:
                 return None
             entries = snapshot.storage_entries()
+            if self.recovery_required and self.outgoing_identity is not None:
+                for entry in entries:
+                    entry_identity = entry.get('identity') or individual(entry)
+                    recovery = (same_identity(entry_identity, self.outgoing_identity)
+                                or entry_identity == self.outgoing_identity)
+                    if entry.get('box') == snapshot.active_box and recovery:
+                        return entry.get('position')
             for entry in entries:
                 entry_identity = entry.get('identity') or individual(entry)
                 incoming = (entry.get('species') == self.species

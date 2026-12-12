@@ -473,3 +473,43 @@ def test_pending_replacement_survives_failed_withdrawal_when_outgoing_is_recover
     snapshot.party = tuple(TransactionMon(f'party-{index}', dex=100 + index) for index in range(5))
     assert policy._replacement_recovery_pending(snapshot) is True
     assert policy.pc.species == incoming.species
+
+
+def test_replacement_evaluation_matches_live_members_by_identity_not_position():
+    policy = StrategicPolicy(strategy_mode='strategic_trainer')
+    first = transaction_entry(TransactionMon('first', dex=31), 1, 1)
+    second = transaction_entry(TransactionMon('second', dex=32), 1, 2)
+    rows = [first, second]
+    evaluations = [
+        SimpleNamespace(identity=second['identity'], battle_effectiveness=222,
+                         matchup_readiness=82, offensive_coverage=('ICE',), roles=('fighter',),
+                         training_investment=2),
+        SimpleNamespace(identity=first['identity'], battle_effectiveness=111,
+                         matchup_readiness=81, offensive_coverage=('FIRE',), roles=('fighter',),
+                         training_investment=1),
+    ]
+    policy._merge_replacement_evaluations(rows, evaluations)
+    assert rows[0]['battle_power'] == 111
+    assert rows[0]['coverage'] == ('FIRE',)
+    assert rows[1]['battle_power'] == 222
+    assert rows[1]['coverage'] == ('ICE',)
+
+
+def test_rejected_postdeposit_incoming_forces_exact_outgoing_recovery():
+    outgoing = TransactionMon('Pidgey', dex=16)
+    incoming = TransactionMon('Eevee', dex=25, battle_power=0, matchup_readiness=None)
+    outgoing_entry = transaction_entry(outgoing, 1, 9)
+    incoming_entry = transaction_entry(incoming, 1, 4)
+    policy = StrategicPolicy(strategy_mode='strategic_trainer')
+    policy.pc.species = incoming.species
+    policy.pc.storage_slot = (1, 4)
+    policy.pc.outgoing_index = 2
+    policy.pc.incoming_identity = incoming_entry['identity']
+    policy.pc.outgoing_identity = outgoing_entry['identity']
+    snapshot = storage_snapshot([incoming_entry, outgoing_entry], party_count=5)
+    snapshot.party = tuple(TransactionMon(f'party-{index}', dex=100 + index) for index in range(5))
+    assert policy._replacement_revalidate(snapshot) is False
+    assert policy.pc.recovery_required is True
+    decision = policy.pc.step(snapshot, SimpleNamespace(cursor=(0, 0), menu_index=0, scroll=0),
+                               'pc', 'party_upgrade', None, {})
+    assert decision.request == ('withdraw', 9)
