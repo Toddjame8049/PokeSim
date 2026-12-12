@@ -339,6 +339,7 @@ class StrategicPolicy(Policy):
         self.released_note = None
         self.swap_recommendation = None
         self.swap_decisions = []
+        self.replacement_audit = None
         self.pending_trade_key = None
         self.observed_map = None
         self.settle_until = 0
@@ -639,6 +640,7 @@ class StrategicPolicy(Policy):
         if self.pickups.active and s.map not in LEAGUE:
             choice.offer(self.pickups.goal(self.pickups.active), choice.errand_candidate('collect_pickup', 'pickup'),
                          site='pickup')
+        self._finish_replacement_recovery(s)
         if self.pc.species:
             if self.strategy_mode != STRATEGIC_TRAINER_MODE:
                 if any(p.species == self.pc.species for p in s.party) or self.pc.destination is None:
@@ -1061,6 +1063,18 @@ class StrategicPolicy(Policy):
         if heal is not None and not in_league and not ball_at_hand(s, choice.goal, self.nav):
             choice.offer(heal, choice.errand_candidate('heal', 'heal'), site='heal')
         swap = choice.errand_candidate('party_upgrade', 'party')
+        if self.replacement_audit is not None:
+            skipped = [name for name, blocked in (
+                ('pending_transaction', bool(self.pc.species)),
+                ('box_full', s.box_full), ('box_switch_pending', s.switch_box is not None),
+                ('healing_latched', self.heal.latched), ('goal_owns_party', choice.owns_party),
+                ('priority', not choice.wins(swap)),
+                ('pc_access', 'Pokecenter' not in WORLD.get(s.map, {}).get('name', '')
+                 or WORLD.get(s.map, {}).get('width') != 14),
+                ('mode', self.strategy_mode != STRATEGIC_TRAINER_MODE or YELLOW),
+            ) if blocked]
+            if skipped:
+                self.replacement_audit({'status': 'skipped', 'conditions': skipped, 'frame': s.frame})
         # A box change waiting for this PC visit goes first, the early switch (Snapshot.switch_box) as much
         # as a full box. A swap that cut into the early switch let a restock in, the walk to the Mart took
         # the run out of the Center, and outside the switch won again, so the two traded places at the door.
@@ -1077,6 +1091,7 @@ class StrategicPolicy(Policy):
                     owner_preferences=self._preferences(),
                     game_version='red')
                 self.swap_recommendation = recommendation
+                self._audit_replacement(recommendation, s, 'selection')
                 if recommendation.accepted:
                     choice.offer(Goal('party_upgrade', 'Bring a stronger reserve onto the team',
                                       'Swap an underused reserve for a useful Pokémon already in storage',
@@ -1727,8 +1742,27 @@ class StrategicPolicy(Policy):
     def _end_swap(self):
         self._start_swap(None, None)
 
+    def _finish_replacement_recovery(self, snapshot):
+        """Close recovery before a restored full party can trigger another deposit."""
+        if (not self.pc.recovery_required or self.pc.outgoing_identity is None
+                or not any(self._same_individual(strategic_identity(mon), self.pc.outgoing_identity)
+                           for mon in snapshot.party)):
+            return False
+        self.swap_decisions.append({'status': 'recovered', 'incoming': self.pc.incoming_identity,
+                                    'outgoing': self.pc.outgoing_identity,
+                                    'reason': 'Exact outgoing Pokemon restored to the party'})
+        self._end_swap()
+        return True
+
+    def _audit_replacement(self, recommendation, snapshot, phase):
+        if self.replacement_audit is not None:
+            self.replacement_audit({'status': 'evaluated', 'frame': snapshot.frame,
+                                    'phase': phase, **asdict(recommendation)})
+
     def _replacement_revalidate(self, snapshot):
         """Validate the current phase of the pending swap without requiring future state."""
+        if self._finish_replacement_recovery(snapshot):
+            return False
         if self.strategy_mode != STRATEGIC_TRAINER_MODE or YELLOW or not self.pc.species:
             return False
         party_rows, storage_rows, opponent_level = self._replacement_evaluation_inputs(snapshot)
@@ -1775,6 +1809,7 @@ class StrategicPolicy(Policy):
             required_roles=('fighter',),
             owner_preferences=self._preferences(),
             game_version='red')
+        self._audit_replacement(recommendation, snapshot, 'revalidation')
         if not recommendation.accepted or recommendation.incoming is None or recommendation.outgoing is None:
             if not outgoing_in_party and outgoing_entry is not None:
                 self.pc.recovery_required = True
@@ -1803,7 +1838,10 @@ class StrategicPolicy(Policy):
             opponent_level = 0
         try:
             evaluated = evaluate_snapshot(snapshot, game_version='red')
-        except (KeyError, TypeError, ValueError, AttributeError):
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            if self.replacement_audit is not None:
+                self.replacement_audit({'status': 'evaluation_unavailable',
+                                        'frame': snapshot.frame, 'error': str(error)})
             return party_rows, storage_rows, opponent_level
         self._merge_replacement_evaluations(party_rows, evaluated.members)
         self._merge_replacement_evaluations(storage_rows, evaluated.pc_alternatives)

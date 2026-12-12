@@ -366,6 +366,8 @@ def run_one(args, watch=None):
     errors = 0
     recoveries = getattr(run.policy, 'recoveries', 0)
     snapshot = read()
+    from pokesim.replay.party_audit import PartyAudit
+    party_audit = PartyAudit(run.policy, snapshot)
     from pokesim.policies.battle import BALLS
     from pokesim.strategy_data import SPECIES
 
@@ -430,6 +432,7 @@ def run_one(args, watch=None):
         except Exception:  # A snapshot read can fail mid transition. The next one counts.
             current = None
         if current is not None:
+            party_audit.observe(current, run.frame)
             balls_now = ball_count(current)
             balls_consumed += max(previous_ball_count - balls_now, 0)
             previous_ball_count = balls_now
@@ -502,6 +505,9 @@ def run_one(args, watch=None):
         'fair_wild_dvs': bool(args.fair_wild_dvs),
         'story': [key for key in story if key not in (story if held is None else held)],
         'strategy_mode': getattr(args, 'strategy_mode', 'original'),
+        'party_replacement': party_audit.summary(),
+        'checkpoint_sha256': hashlib.sha256(Path(args.state).read_bytes()).hexdigest(),
+        'seed': args.seed, 'requested_frames': args.frames,
         'encounters': encounters, 'captures': captures,
         'capture_decisions': capture_decisions, 'balls_consumed': balls_consumed,
         'starting_owned': starting_owned, 'ending_owned': len(snapshot.owned),

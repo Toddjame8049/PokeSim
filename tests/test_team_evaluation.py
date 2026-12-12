@@ -1,4 +1,6 @@
-from pokesim.ram import PartyMon, Snapshot
+from dataclasses import asdict, replace
+
+from pokesim.ram import PartyMon, Snapshot, StoredMon
 from pokesim.strategy import ORIGINAL_MODE, evaluate_snapshot, evaluate_team
 
 
@@ -122,4 +124,33 @@ def test_snapshot_adapter_uses_real_readiness_and_decoded_move_data():
     assert result.members[0].usable_pp is not None
     assert result.members[0].usable_moves
     assert 'NORMAL' in result.members[0].offensive_coverage
+
+
+def test_decoded_party_and_storage_evaluations_merge_by_canonical_identity():
+    from pokesim.policies.strategic import StrategicPolicy
+    from pokesim.trade.preferences import identity
+
+    party = (PartyMon(0x99, 30, 30, 16, 'BULBASAUR', moves=(33,), pp=(35,),
+                      dvs=(10,) * 5, stat_exp=(0,) * 5, trainer_id=123),)
+    stored = StoredMon(1, 0, 0x99, 20, 'BULBASAUR', (33,), 8000, (9,) * 5, (0,) * 5,
+                       trainer_id=123, hp=40, pp=(35,))
+    snapshot = Snapshot(0, 1, 1, 1, 0, party, frozenset({1}), frozenset({1}), 1000, (), 0, 0, 0, 0, 0,
+                        '', '', (0, 0, 0), False, False)
+    snapshot = replace(snapshot, stored_details=(stored,),
+                       stored_pokemon=((stored.box, stored.species, stored.level, stored.nick),))
+    before = asdict(snapshot)
+    evaluated = evaluate_snapshot(snapshot)
+    assert evaluated.members[0].identity == identity(asdict(party[0]))
+    assert evaluated.pc_alternatives[0].identity == identity(asdict(stored))
+    assert evaluated.members[0].identity != evaluated.pc_alternatives[0].identity
+    policy = StrategicPolicy(strategy_mode='strategic_trainer')
+    party_rows, storage_rows, _ = policy._replacement_evaluation_inputs(snapshot)
+    for row, member in ((party_rows[0], evaluated.members[0]),
+                        (storage_rows[0], evaluated.pc_alternatives[0])):
+        assert row['battle_power'] == member.battle_effectiveness > 0
+        assert row['matchup_readiness'] == member.matchup_readiness
+        assert row['coverage'] == member.offensive_coverage
+        assert row['roles'] == member.roles
+        assert row['training_investment'] == member.training_investment
+    assert asdict(snapshot) == before
 

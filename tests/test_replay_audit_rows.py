@@ -1,5 +1,6 @@
 """Report rows in the replay audit: one goal key can cover many hunts, so each hunt kind and target gets its own row."""
 import json
+import hashlib
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -253,6 +254,8 @@ def _walk(in_battle=0, experience=8000, items=()):
     lapras.experience = experience
     at = _snapshot([lapras], [])
     at.items, at.in_battle = items, in_battle
+    at.battle_type = 0
+    at.map, at.enemy_species, at.enemy_level = 1, 0x54, 10
     return at
 
 
@@ -271,7 +274,9 @@ def _audit(monkeypatch, out, steps, completed=None):
         run.frame += 100
     run.step = step
     monkeypatch.setattr(rung, '_open', lambda *args: (run, lambda: reads[run.frame // 100], 'yellow'))
-    rung.run_one(SimpleNamespace(randomizer='', rom='yellow.gb', state='badges_6.state', data_root=None, seed=7,
+    state = out.with_suffix('.state')
+    state.write_bytes(b'audit fixture')
+    rung.run_one(SimpleNamespace(randomizer='', rom='yellow.gb', state=state, data_root=None, seed=7,
                                  fair_wild_dvs=False, lead_in=0, reseed_goals=False, frames=100 * len(steps), out=out))
     return json.loads(out.read_text(encoding='utf-8'))
 
@@ -283,6 +288,10 @@ def test_a_battle_on_an_errands_way_does_not_cut_the_errand_short(monkeypatch, t
     trip = [('restock', _walk()), ('restock', battle), ('party_surf', battle), ('party_surf', won),
             ('restock', won), ('restock', _walk(experience=8100, items=((17, 5),))), ('story', won), ('story', won)]
     result = _audit(monkeypatch, tmp_path / 'trip.json', trip)
+    assert result['checkpoint_sha256'] == hashlib.sha256(b'audit fixture').hexdigest()
+    assert result['seed'] == 7
+    assert result['requested_frames'] == 100 * len(trip)
+    assert result['party_replacement']['counts'] == {}
     assert result['wasted'] == {} and result['spans'] == {'restock': 1, 'party_surf': 1}
     # A battle after which the run turns to another goal still leaves the walk before it wasted.
     turned = [('restock', _walk()), ('restock', battle), ('party_surf', battle), ('party_surf', won),

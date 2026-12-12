@@ -17,6 +17,7 @@ from pokecore.identity import same as same_identity
 
 from ..battle_power import battle_power
 from ..pokemon import TYPES, stored_strength
+from ..trade.preferences import identity as canonical_identity
 from ..strategy_data import MOVES, SPECIES
 from ..planning.readiness import READY, READY_HP
 from ..policies.battle import HM_MOVES, effectiveness
@@ -221,6 +222,7 @@ def _team_weaknesses(members):
 
 def _snapshot_mon(mon):
     data = dict(mon) if isinstance(mon, Mapping) else asdict(mon)
+    data['identity'] = canonical_identity(data) or data.get('identity')
     if not data.get('types'):
         data['types'] = tuple(SPECIES.get(data.get('species'), {}).get('types', ()))
     if not data.get('dvs') or not data.get('stat_exp'):

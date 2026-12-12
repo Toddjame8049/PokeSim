@@ -513,3 +513,19 @@ def test_rejected_postdeposit_incoming_forces_exact_outgoing_recovery():
     decision = policy.pc.step(snapshot, SimpleNamespace(cursor=(0, 0), menu_index=0, scroll=0),
                                'pc', 'party_upgrade', None, {})
     assert decision.request == ('withdraw', 9)
+
+    # The recovered member is appended by the cartridge, not restored at index 2.
+    snapshot.party = (*snapshot.party, outgoing)
+    snapshot.storage_entries = lambda: [incoming_entry]
+    decision = policy.pc.step(snapshot, SimpleNamespace(cursor=(0, 0)),
+                               'pc', 'party_upgrade', None, {})
+    assert decision.request is None
+    assert policy.pc.species is None
+    assert policy.pc.storage_slot is None
+    assert policy.pc.outgoing_identity is None
+    assert policy.pc.incoming_identity is None
+    assert policy.pc.recovery_required is False
+    assert policy.swap_decisions[-1]['status'] == 'recovered'
+    again = policy.pc.step(snapshot, SimpleNamespace(cursor=(0, 0)),
+                            'pc', 'party_upgrade', None, {})
+    assert again.request is None
